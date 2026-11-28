@@ -47,6 +47,9 @@ jobs:
     # Measuring coverage needs the test suite to run under llvm-cov
     # instrumentation, so this is its own job rather than part of build-test.
     runs-on: ubuntu-latest
+    env:
+      # `secrets` isn't available in step-level `if:`; expose it via env.
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -59,7 +62,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
 
       - name: Generate code coverage (LCOV)
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
@@ -71,17 +76,17 @@ jobs:
         # Skipped when CODECOV_TOKEN isn't configured (e.g. PRs from forks);
         # the HTML artifact below is still produced so a reviewable report
         # always exists.
-        if: ${{ secrets.CODECOV_TOKEN != '' }}
-        uses: codecov/codecov-action@v4
+        if: env.CODECOV_TOKEN != ''
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
 
       - name: Upload HTML coverage report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
-          path: target/llvm-cov/html/index.html
+          path: target/llvm-cov/html/
 
   deny:
     runs-on: ubuntu-latest
