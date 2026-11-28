@@ -318,11 +318,10 @@ pub fn verify_entry(
 ///
 /// # Errors
 ///
-/// Returns [`SorochargeError::InvalidSignature`] if the summed weight of
-/// delegates whose signatures verify is below `threshold`. An individual
-/// signature that fails to verify, or a signer absent from
-/// `signers_with_weights`, is not itself an error — it simply contributes no
-/// weight, so the entry fails only if the remaining weight falls short.
+/// Returns [`SorochargeError::InvalidSignature`] if the total valid
+/// signature weight is below the threshold. Nodes whose key or signature
+/// cannot be verified are silently skipped rather than immediately
+/// rejected — only the aggregate weight decides.
 ///
 /// Returns [`SorochargeError::ExpiredEntry`] or
 /// [`SorochargeError::ExpirationExceedsAllowance`] for an entry that has
@@ -337,6 +336,55 @@ pub fn verify_entry(
 /// only accepts legacy `Address` credentials for pull mode. However, any
 /// direct caller of `sorocharge-signer` using `Delegated` credentials is
 /// exposed to this gap, and this function provides the missing verification.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
+/// use sorocharge_signer::{
+///     build_charge_entry, parse_address, sign_entry, verify_delegated_threshold,
+///     Address, ChargeParams, CredentialKind, SorochargeError, Signer,
+/// };
+/// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
+///
+/// struct LocalSigner(SigningKey);
+///
+/// impl Signer for LocalSigner {
+///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+///         Ok(self.0.sign(preimage).to_bytes())
+///     }
+///     fn address(&self) -> Address {
+///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+///             self.0.verifying_key().to_bytes(),
+///         ))))
+///     }
+/// }
+///
+/// let delegate = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// let params = ChargeParams {
+///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
+///     amount: 1_000,
+///     payer: parse_address("GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7")?,
+///     recipient: parse_address("GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N")?,
+///     valid_until_ledger: 100_000,
+/// };
+///
+/// // A single delegate with threshold=1: one valid signature satisfies the policy.
+/// let unsigned = build_charge_entry(
+///     &params,
+///     CredentialKind::Delegated {
+///         signers: vec![delegate.address()],
+///     },
+/// )?;
+/// let network = "Test SDF Network ; September 2015";
+/// let signed = sign_entry(unsigned, &delegate, network)?;
+///
+/// let weights = vec![(delegate.address(), 1u32)];
+/// verify_delegated_threshold(&signed, &params, 99_999, network, &weights, 1)?;
+/// # Ok(())
+/// # }
+/// ```
 pub fn verify_delegated_threshold(
     entry: &SignedEntry,
     expected: &ChargeParams,
@@ -1139,6 +1187,68 @@ mod tests {
                     signature_expiration_ledger: 1_000,
                     allowed_until_ledger: 900,
                 })
+            );
+        }
+
+        /// A node whose signature bytes fail Ed25519 verification is silently
+        /// skipped — its weight is not added — rather than causing the
+        /// function to return [`SorochargeError::InvalidSignature`]
+        /// immediately. This pins the "skip invalid, aggregate remaining"
+        /// semantics so a future refactor that changes `continue` to an
+        /// early return would be caught here.
+        #[test]
+        fn node_with_invalid_signature_bytes_is_silently_skipped() {
+            let delegates = [delegate(0x01), delegate(0x02)];
+            // Only delegate(0x01) signs; delegate(0x02)'s node stays void.
+            let (signed, params) = build_signed_delegated(&delegates, &[0], 1_000, 1_000, NETWORK);
+
+            // Replace delegate(0x02)'s void signature with a structurally-
+            // valid scval whose 64-byte signature field is garbage — the
+            // public key is a valid curve point (from the already-signed
+            // node) so VerifyingKey::from_bytes succeeds, but verify() will
+            // reject the random signature bytes.
+            let SorobanCredentials::AddressWithDelegates(mut creds) =
+                signed.as_xdr().credentials.clone()
+            else {
+                panic!("expected AddressWithDelegates credentials");
+            };
+
+            let signed_node_scval = creds
+                .delegates
+                .iter()
+                .find(|d| d.signature != ScVal::Void)
+                .map(|d| d.signature.clone())
+                .expect("one node should have been signed");
+            let (good_public_key, _) = extract_account_signature(&signed_node_scval)
+                .expect("signed node should carry an extractable key");
+
+            let mut delegate_vec: Vec<_> = creds.delegates.iter().cloned().collect();
+            for node in &mut delegate_vec {
+                if node.signature == ScVal::Void {
+                    // Valid key so from_bytes succeeds, but [0xAA; 64] is not
+                    // a valid ed25519 signature over any payload.
+                    node.signature =
+                        build_account_signature_scval(good_public_key, [0xAAu8; 64]).unwrap();
+                    break;
+                }
+            }
+            creds.delegates = delegate_vec.try_into().unwrap();
+            let tampered = SignedEntry::from_xdr(SorobanAuthorizationEntry {
+                credentials: SorobanCredentials::AddressWithDelegates(creds),
+                root_invocation: signed.as_xdr().root_invocation.clone(),
+            });
+
+            let weights: Vec<(Address, u32)> =
+                delegates.iter().map(|(_, a)| (a.clone(), 1)).collect();
+
+            // threshold=1; delegate(0x01) signed correctly so total weight = 1 ≥ threshold.
+            // The tampered node must be silently skipped, not cause an error.
+            let result = verify_delegated_threshold(&tampered, &params, 500, NETWORK, &weights, 1);
+            assert_eq!(
+                result,
+                Ok(()),
+                "a node with an invalid ed25519 signature must be silently skipped, \
+                 not cause an immediate InvalidSignature return"
             );
         }
 
