@@ -1,6 +1,6 @@
 {
   "description": "delegated_transfer_many_signers: three delegate signers listed in deliberately unsorted order, exercising the XDR-address-byte sort and duplicate detection at a scale the two-signer fixture cannot distinguish from an already-sorted input",
-  "sdk_version": "17.2.0",
+  "sdk_version": "17.4.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
   "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",

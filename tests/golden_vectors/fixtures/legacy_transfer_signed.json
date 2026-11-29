@@ -1,6 +1,6 @@
 {
   "description": "legacy_transfer_signed: a SorobanAuthorizationEntry for a SEP-41 transfer",
-  "sdk_version": "17.2.0",
+  "sdk_version": "17.4.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
   "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",

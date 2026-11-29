@@ -191,7 +191,7 @@ function writeFixture(
   const { amount: fixtureAmount = amount, ...rest } = extra;
   const fixture = {
     description: `${name}: a SorobanAuthorizationEntry for a SEP-41 transfer`,
-    sdk_version: "17.2.0",
+    sdk_version: "17.4.0",
     asset_contract: assetContract,
     payer,
     recipient,
