@@ -1,6 +1,6 @@
 {
   "description": "legacy_transfer_max_amount: a transfer of i128::MAX, the largest representable i128 amount, exercising the Int128Parts hi/lo split at its upper boundary (hi = i64::MAX, lo = u64::MAX)",
-  "sdk_version": "17.2.0",
+  "sdk_version": "17.4.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
   "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",

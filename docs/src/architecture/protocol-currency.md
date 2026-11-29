@@ -29,7 +29,7 @@ The workspace pins, verified to support both protocol versions:
 | `stellar-xdr` | `=30.0.0` |
 | `stellar-rpc-client` | `=30.0.0` |
 | `stellar-strkey` | `=1.0.0` |
-| `@stellar/stellar-sdk` (dev-only golden vectors) | `17.2.0` |
+| `@stellar/stellar-sdk` (dev-only golden vectors) | `17.4.0` |
 
 `stellar-xdr` 30.0.0 carries the CAP-71 `AddressV2` and delegated-signer
 (`AddressWithDelegates`) credential variants this library builds, signs, and
