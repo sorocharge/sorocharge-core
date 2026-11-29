@@ -88,7 +88,7 @@ pre-vetted and intentional:
   "exec_functions": [
     {
       "path": "scripts/example.py",
-      "reason": "subprocess.run(['gh', ...]) only — no user-controlled input"
+      "reason": "shells out to the gh CLI with fixed arguments only — no user-controlled input"
     }
   ]
 }
