@@ -365,12 +365,16 @@ fn random_nonce() -> Result<i64, SorochargeError> {
 ///
 /// # Errors
 ///
-/// Returns [`SorochargeError::UnsupportedCredentialType`] for a
-/// `credential` this build of the library does not yet construct XDR for,
-/// [`SorochargeError::XdrEncodingFailed`] if a value can't be encoded
-/// into its XDR-constrained shape (e.g. a `VecM` length limit), and
-/// [`SorochargeError::NonceGenerationFailed`] if the OS random-number source
-/// fails while drawing the nonce.
+/// - [`SorochargeError::AmountNonPositive`] if `params.amount` is zero or
+///   negative.
+/// - [`SorochargeError::EmptyDelegateSigners`] if `credential` is
+///   [`CredentialKind::Delegated`] with an empty signer list.
+/// - [`SorochargeError::DuplicateDelegateSigner`] if `credential` is
+///   [`CredentialKind::Delegated`] with any repeated signer address.
+/// - [`SorochargeError::XdrEncodingFailed`] if any value can't be encoded
+///   into its XDR-constrained shape (e.g. a `VecM` length limit).
+/// - [`SorochargeError::NonceGenerationFailed`] if the OS random-number
+///   source fails while drawing the nonce.
 ///
 /// # Example
 ///
