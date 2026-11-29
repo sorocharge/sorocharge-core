@@ -18,9 +18,7 @@ pub enum MppError {
     /// the `reqwest` client fails to build, because no request can be made
     /// without it and the caller's remedy (check the HTTP/TLS environment)
     /// is the same.
-    HttpRequestFailed {
-        reason: String,
-    },
+    HttpRequestFailed { reason: String },
     /// The resource responded with neither `402` nor `200`.
     ///
     /// Audited return sites, all in `get_with_payment` in `client.rs`:
@@ -31,9 +29,7 @@ pub enum MppError {
     ///   rejected the credential, and it is reported with that status
     ///   rather than restarting the payment flow, so the client never pays
     ///   twice for one request.
-    UnexpectedStatus {
-        status: u16,
-    },
+    UnexpectedStatus { status: u16 },
     /// A `402` response carried no `WWW-Authenticate: Payment` challenge.
     ///
     /// Audited: the only return site is `get_with_payment` in `client.rs`,
@@ -57,9 +53,7 @@ pub enum MppError {
     ///   challenge the server issued. A deliberate fold-in: the echoed
     ///   challenge is the same challenge, coming back from the client, and
     ///   an unusable or altered copy is rejected the same way.
-    InvalidChallenge {
-        reason: String,
-    },
+    InvalidChallenge { reason: String },
     /// The challenge named a payment method other than `"stellar"`.
     ///
     /// Audited return sites, carrying the offending method as `method`:
@@ -69,9 +63,7 @@ pub enum MppError {
     ///   `challenge.method` is not `"stellar"`.
     ///
     /// Both match the documented meaning; no mismatch found.
-    UnsupportedMethod {
-        method: String,
-    },
+    UnsupportedMethod { method: String },
     /// The challenge named an intent other than `"charge"` (MPP
     /// session/channel mode, which uses a different signing primitive
     /// entirely, is explicitly out of scope for this crate).
@@ -79,46 +71,100 @@ pub enum MppError {
     /// Call sites span `client.rs` and `server.rs`. All sites check conformance
     /// with the MPP specification for the supported intent.
     /// Audited for issue tracker; no mismatch found.
-    UnsupportedIntent {
-        intent: String,
-    },
+    UnsupportedIntent { intent: String },
     /// The challenge's `request` field did not base64url-decode to valid
     /// charge-request JSON.
     ///
     /// Returned by `encode_base64url_jcs` in `header.rs` (when JCS serialization
     /// fails) and by client challenge-parsing logic when the `request` parameter
     /// fails to decode or deserialize. Audited for issue #294; no mismatch found.
-    InvalidChargeRequest {
-        reason: String,
-    },
+    InvalidChargeRequest { reason: String },
     /// A network identifier this crate does not have a CAIP-2 mapping for.
     ///
     /// Returned by `caip2_for_passphrase` in `network.rs` when given a network
     /// passphrase other than mainnet's or testnet's. All call sites check
     /// network identifier validity against supported CAIP-2 mappings.
     /// Audited for issue #309; no mismatch found.
-    UnsupportedNetwork {
-        network: String,
-    },
+    UnsupportedNetwork { network: String },
     /// The challenge has already passed its `expires` timestamp.
     ///
     /// Audited across `client.rs` and `server.rs`; every call site strictly checks
     /// whether the current timestamp has passed the challenge's `expires` field.
     /// No mismatch found.
     ChallengeExpired,
-    /// `sorocharge-signer` failed to build or sign the charge entry.
+    /// `sorocharge-signer` returned an error that this crate passes through
+    /// unchanged, via `From<SorochargeError>` or the fallback arm in
+    /// `network::caip2_for_passphrase`.
+    ///
+    /// Returned when:
+    /// - building the charge authorization entry (`build_charge_entry`) fails
+    ///   in `MppClient::get_with_payment`;
+    /// - signing that entry (`sign_entry`) fails in the same method;
+    /// - the [`Signer`](sorocharge_signer::Signer) fails to sign the outer
+    ///   transaction hash, in `sign_transaction`. That runs for the
+    ///   client's unsponsored (`feePayer: false`) transaction and for the
+    ///   server's sponsored settlement transaction;
+    /// - `sorocharge_signer::caip2_for_passphrase` returns any error other
+    ///   than `UnsupportedNetwork`. That is a defensive fallback that cannot
+    ///   currently trigger, since `UnsupportedNetwork` is the only error
+    ///   that function produces.
+    ///
+    /// Signing and building failures are folded together because
+    /// `SorochargeError` already distinguishes them; match on the inner
+    /// error to tell them apart.
     Signing(SorochargeError),
-    /// Building or parsing an XDR structure failed.
-    XdrEncodingFailed {
-        reason: String,
-    },
-    XdrDecodingFailed {
-        reason: String,
-    },
-    /// The credential's JSON did not deserialize into the expected shape.
-    InvalidCredential {
-        reason: String,
-    },
+    /// Building or serializing an XDR structure failed. Parsing and
+    /// base64-decoding XDR is reported as [`MppError::XdrDecodingFailed`]
+    /// instead.
+    ///
+    /// Returned when:
+    /// - a transaction-building helper cannot fit a value into its
+    ///   XDR-bounded container (the `transfer` symbol, its arguments, the
+    ///   auth entries, the operations list, the signature bytes or the
+    ///   signatures list);
+    /// - the transaction hash cannot be computed while signing;
+    /// - a finished transaction envelope cannot be serialized to base64 XDR,
+    ///   in `MppClient::get_with_payment`.
+    ///
+    /// It is also returned for two conditions that are not XDR failures but
+    /// have no more specific variant: a signer or payer address that is not
+    /// an Ed25519 account (`sign_transaction`; `MppClient::get_with_payment`,
+    /// both on the unsponsored path and in a final check that applies to
+    /// every payment; and the server's own signer in sponsored
+    /// settlement). These are deliberate fold-ins: such an address has no
+    /// Ed25519 key to put in the transaction source or signature hint, so it
+    /// cannot be encoded as a transaction.
+    XdrEncodingFailed { reason: String },
+    /// Base64-decoding or parsing an XDR structure failed. Building or
+    /// serializing XDR is reported as [`MppError::XdrEncodingFailed`]
+    /// instead.
+    ///
+    /// Returned when:
+    /// - the credential's `Payload::Transaction` string is not a valid
+    ///   base64 `TransactionEnvelope`, in `MppServer::settle_credential`
+    ///   (pull mode);
+    /// - the `transaction_data` returned by an RPC simulation is not a valid
+    ///   base64 `SorobanTransactionData`, in `MppClient::get_with_payment`
+    ///   (unsponsored flow) and in the server's sponsored settlement.
+    ///
+    /// The first case is untrusted input from the payer; the other two are
+    /// RPC responses. Malformed JSON, base64url or challenge parameters are
+    /// reported as [`MppError::InvalidChallenge`] or
+    /// [`MppError::InvalidChargeRequest`], not this variant, and a
+    /// structurally valid envelope of the wrong shape is
+    /// [`MppError::UnexpectedTransactionShape`].
+    XdrDecodingFailed { reason: String },
+    /// A push-mode (`Payload::Hash`) credential's transaction hash is not a
+    /// 64-character hex string encoding 32 bytes.
+    ///
+    /// This is the only place the crate returns this variant
+    /// (`MppServer::settle_credential`, push mode, before the hash is looked
+    /// up over RPC). This crate never deserializes a credential's JSON
+    /// itself: the caller parses the `Credential`, and a malformed
+    /// `Payload::Transaction` is reported as
+    /// [`MppError::XdrDecodingFailed`] or
+    /// [`MppError::UnexpectedTransactionShape`] instead.
+    InvalidCredential { reason: String },
     /// The transaction does not authorize a single, bare SEP-41
     /// `transfer(from, to, amount)` call.
     ///
@@ -128,9 +174,7 @@ pub enum MppError {
     /// function or argument shape, authorization-entry count or
     /// sub-invocations, and a mismatch between the transaction operation and
     /// authorization invocation all violate this condition. No mismatch found.
-    UnexpectedTransactionShape {
-        reason: String,
-    },
+    UnexpectedTransactionShape { reason: String },
     /// An authorization entry used a credential type the spec forbids for
     /// pull mode (anything other than legacy `sorobanCredentialsAddress`).
     ///
@@ -169,9 +213,7 @@ pub enum MppError {
     /// failed Stellar RPC call during payment preparation or settlement. No
     /// validation or other non-RPC failure is folded into this variant.
     /// No mismatch found.
-    RpcFailed {
-        reason: String,
-    },
+    RpcFailed { reason: String },
     /// The pushed transaction hash has already been consumed (replay).
     ///
     /// Returned by `settle_push_mode` in `server.rs` when the caller's replay
@@ -188,9 +230,7 @@ pub enum MppError {
     /// variant if the simulated fee exceeds the server's configured
     /// `max_transaction_fee_stroops` ceiling, as no separate error variant exists.
     /// Audited for issue #307.
-    VerificationFailed {
-        reason: String,
-    },
+    VerificationFailed { reason: String },
     /// Verification succeeded but on-chain settlement failed.
     ///
     /// Returned by `settle_pull_mode` in `server.rs` when RPC transaction
@@ -198,9 +238,7 @@ pub enum MppError {
     /// is not `"SUCCESS"`. All call sites execute strictly after all verification
     /// checks have passed.
     /// Audited for issue #308; no mismatch found.
-    SettlementFailed {
-        reason: String,
-    },
+    SettlementFailed { reason: String },
 }
 
 impl fmt::Display for MppError {
