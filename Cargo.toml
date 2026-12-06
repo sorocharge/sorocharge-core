@@ -15,7 +15,7 @@ repository = "https://github.com/sorocharge/sorocharge-core"
 
 [workspace.dependencies]
 stellar-xdr = { version = "=30.0.0", features = ["std", "serde", "base64"] }
-stellar-strkey = { version = "=1.0.0" }
+stellar-strkey = { version = "=1.0.1" }
 stellar-rpc-client = { version = "=30.0.0" }
 ed25519-dalek = { version = "=3.0.0" }
 getrandom = { version = "=0.4.3" }
