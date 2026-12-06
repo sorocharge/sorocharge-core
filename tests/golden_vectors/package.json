@@ -10,7 +10,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@stellar/stellar-sdk": "17.4.0",
+    "@stellar/stellar-sdk": "17.5.0",
     "eslint": "10.15.0",
     "prettier": "3.10.1"
   }
