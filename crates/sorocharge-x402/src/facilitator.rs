@@ -574,26 +574,21 @@ impl<'a> Facilitator<'a> {
         let final_tx = rebuild_for_settlement(
             &tx,
             facilitator_account_id,
-            u32::try_from(fee).unwrap_or(u32::MAX), // fee is i64 from the simulation + inclusion buffer. u32::MAX is
-            // 4.3e9 stroops (~0.039 XLM). Real Stellar fees are typically
-            // < 10_000 stroops. unwrap_or(u32::MAX) ensures we never silently
-            // saturate a fee that's genuinely too high; the FeeExceedsCeiling
-            // check above will already have refused such cases. If fee somehow
-            // exceeds u32::MAX (extremely unlikely), the transaction won't be
-            // submited with an maximal fee rather than erroring out of band.
+            // `fee` has already passed the FeeExceedsCeiling check above. If it
+            // still does not fit in u32 (possible only with a configured ceiling
+            // above u32::MAX), it is clamped to u32::MAX (4,294,967,295 stroops,
+            // about 429.5 XLM) and the transaction is signed and submitted with
+            // that fee; no error is returned.
+            u32::try_from(fee).unwrap_or(u32::MAX),
             next_seq_num,
             TransactionExt::V1(soroban_data),
         );
 
         let network_id = network_id_hash(&self.network_passphrase);
         let signed_envelope = sign_transaction(final_tx, self.signer, network_id)?;
-        let TransactionEnvelope::Tx(signed_v1) = &signed_envelope else {
-            unreachable!("sign_transaction always returns a v1 envelope")
-        };
-
         let response = self
             .rpc
-            .send_transaction_polling(&TransactionEnvelope::Tx(signed_v1.clone()))
+            .send_transaction_polling(&TransactionEnvelope::Tx(signed_envelope))
             .await
             .map_err(|e| X402Error::SettlementFailed {
                 reason: e.to_string(),

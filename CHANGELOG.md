@@ -91,6 +91,8 @@ bump may break the API.
 - Dependency advisories: `rustls` 0.23.46 (RUSTSEC-2026-0346..0349), `url`
   2.5.9 (RUSTSEC-2026-0592), and `tokio` 1.54.1, with `cargo-deny` scoped to
   the Linux target.
+- The comment on the MPP client's `valid_until_ledger` computation describes
+  the two-step, round-up division that the code performs.
 
 ### CI
 

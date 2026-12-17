@@ -248,15 +248,10 @@ impl<'a> MppClient<'a> {
         if first.status() == reqwest::StatusCode::OK {
             return Ok(first);
         }
-        if first.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
-            // Protocol-level 402: continue with challenge handling below.
-        } else if first.status().is_server_error() {
-            // Transient 5xx: retry_get already handled backoff; if we're here,
-            // retries were exhausted.
-            return Err(MppError::UnexpectedStatus {
-                status: first.status().as_u16(),
-            });
-        } else {
+        // Only a 402 starts the payment flow. Any other status is an error,
+        // including 5xx: retry_get retries transport failures only and returns
+        // every HTTP response as is.
+        if first.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
             return Err(MppError::UnexpectedStatus {
                 status: first.status().as_u16(),
             });
@@ -345,8 +340,10 @@ impl<'a> MppClient<'a> {
             .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
             .div_ceil(2);
         let valid_until_ledger =
-            // ledger_timeout is the result of dividing seconds_until_expiry by 10
-            // (5 estimated ledger seconds * 2 margin). The result should fit in
+            // ledger_timeout is computed in two steps, each rounding up:
+            // seconds_until_expiry is divided by the 5s ledger estimate to get
+            // the full allowance in ledgers, and that count is then halved for
+            // the margin described above. The result should fit in
             // u32 for any reasonable expiry, but we defensively cap at u32::MAX
             // rather than error out, since the downstream verify_entry check
             // against valid_until_ledger will catch any genuine overflow.
@@ -435,14 +432,8 @@ impl<'a> MppClient<'a> {
             }
             let fee = i64::try_from(simulation.min_resource_fee)
                 .unwrap_or(i64::MAX)
-                // simulation.min_resource_fee is u64; i64::MAX is 9.2e18 while
-                // u64::MAX is 1.8e19, so the conversion can lose the top bit.
-                // However, realistic Stellar resource fees are always orders of
-                // magnitude below this ceiling. The unwrap_or(i64::MAX) ensures we
-                // never silently saturate to a wrong value; instead we get i64::MAX
-                // which will then fail the fee > ceiling check (since 2^63-1 > 50_000),
-                // causing the settlement to be refused rather than submitting a
-                // transaction with a spuriously high fee.
+                // min_resource_fee is u64; a value too large for i64 saturates to
+                // i64::MAX before the buffer is added.
                 .saturating_add(SETTLEMENT_FEE_BUFFER_STROOPS);
             let soroban_data = SorobanTransactionData::from_xdr_base64(
                 &simulation.transaction_data,
@@ -457,13 +448,11 @@ impl<'a> MppClient<'a> {
                 &signed,
                 payer_account_id,
                 next_seq,
-                u32::try_from(fee).unwrap_or(u32::MAX), // fee is i64 from the simulation + buffer. u32::MAX is 4.3e9
-                // stroops (~0.039 XLM). Real Stellar fees are typically
-                // < 10_000 stroops. unwrap_or(u32::MAX) ensures we never silently
-                // saturate a fee that's genuinely too high; the fee check above
-                // will already have refused such cases. If fee somehow exceeds
-                // u32::MAX (extremely unlikely), the transaction won't be
-                // submitted with a maximal fee rather than erroring out of band.
+                // This client applies no fee ceiling of its own (see issue #433).
+                // A fee that does not fit in u32 is clamped to u32::MAX
+                // (4,294,967,295 stroops, about 429.5 XLM), and the payer signs a
+                // transaction with that fee; no error is returned.
+                u32::try_from(fee).unwrap_or(u32::MAX),
                 soroban_data,
                 max_time_unix,
             )?;
@@ -747,6 +736,38 @@ mod tests {
             matches!(result, Err(MppError::UnexpectedStatus { status }) if status == 404),
             "expected UnexpectedStatus with status 404, got {result:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_error_status_is_returned_without_retrying() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_hits = hits.clone();
+        let mock_router = axum::Router::new().route(
+            "/resource",
+            axum::routing::get(move || {
+                route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+        let url = format!("http://{addr}/resource");
+
+        let result = client.get_with_payment(&url, &signer, NETWORK).await;
+
+        assert!(
+            matches!(result, Err(MppError::UnexpectedStatus { status }) if status == 503),
+            "expected UnexpectedStatus with status 503, got {result:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

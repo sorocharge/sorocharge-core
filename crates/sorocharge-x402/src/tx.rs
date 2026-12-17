@@ -226,8 +226,8 @@ pub(crate) fn rebuild_for_settlement(
 }
 
 /// Signs `tx` for submission with `signer`'s key over its
-/// network-identified hash, producing a fully-signed V1
-/// `TransactionEnvelope`. Reuses `sorocharge_signer::Signer` (an interface
+/// network-identified hash, producing a fully-signed
+/// `TransactionV1Envelope`. Reuses `sorocharge_signer::Signer` (an interface
 /// generic over "sign this 32-byte digest") for a transaction-level
 /// signature rather than a Soroban authorization-entry signature — a
 /// different preimage, the same underlying ed25519 operation.
@@ -235,7 +235,7 @@ pub(crate) fn sign_transaction(
     tx: Transaction,
     signer: &dyn Signer,
     network_id: [u8; 32],
-) -> Result<TransactionEnvelope, X402Error> {
+) -> Result<TransactionV1Envelope, X402Error> {
     let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(public_key)))) =
         signer.address()
     else {
@@ -260,12 +260,12 @@ pub(crate) fn sign_transaction(
                 .map_err(|_| xdr_err("signature bytes"))?,
         ),
     };
-    Ok(TransactionEnvelope::Tx(TransactionV1Envelope {
+    Ok(TransactionV1Envelope {
         tx,
         signatures: vec![decorated]
             .try_into()
             .map_err(|_| xdr_err("signatures"))?,
-    }))
+    })
 }
 
 #[cfg(test)]
