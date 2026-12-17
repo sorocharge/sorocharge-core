@@ -475,6 +475,70 @@ mod golden_vector_tests {
             .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"))
     }
 
+    /// Every fixture records the `sdk_version` it was generated from, and
+    /// `tests/golden_vectors/package.json` pins the `@stellar/stellar-sdk`
+    /// version the generator runs against. Nothing else checks they agree,
+    /// so a fixture could be left over from an older SDK after a dependency
+    /// bump — and then the golden vectors prove nothing about the pinned
+    /// SDK. This reads the pin and every fixture and asserts they match.
+    /// It lives in this module so it runs under the existing `golden_vector`
+    /// test filter.
+    #[test]
+    fn every_fixture_sdk_version_matches_the_pinned_package_json() {
+        let golden_dir = format!("{}/../../tests/golden_vectors", env!("CARGO_MANIFEST_DIR"));
+
+        let package_path = format!("{golden_dir}/package.json");
+        let package_contents = std::fs::read_to_string(&package_path)
+            .unwrap_or_else(|e| panic!("failed to read {package_path}: {e}"));
+        let package: serde_json::Value = serde_json::from_str(&package_contents)
+            .unwrap_or_else(|e| panic!("failed to parse {package_path}: {e}"));
+        let pinned = package["devDependencies"]["@stellar/stellar-sdk"]
+            .as_str()
+            .expect("package.json should pin @stellar/stellar-sdk to a string version");
+
+        let fixtures_dir = format!("{golden_dir}/fixtures");
+        let dir = std::fs::read_dir(&fixtures_dir)
+            .unwrap_or_else(|e| panic!("failed to read fixtures directory {fixtures_dir}: {e}"));
+
+        let mut checked = 0usize;
+        for entry in dir {
+            let path = entry
+                .unwrap_or_else(|e| panic!("failed to read an entry in {fixtures_dir}: {e}"))
+                .path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
+            let fixture: serde_json::Value = serde_json::from_str(&contents)
+                .unwrap_or_else(|e| panic!("failed to parse fixture {}: {e}", path.display()));
+            // Only SDK-generated fixtures carry sdk_version. The sac_*
+            // fixtures are captured verbatim from real testnet transactions
+            // (they have tx_hash/source instead) and are not produced by the
+            // pinned SDK, so the pin does not apply to them.
+            let Some(sdk_version) = fixture.get("sdk_version") else {
+                continue;
+            };
+            let sdk_version = sdk_version.as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture {} has a non-string sdk_version field",
+                    path.display()
+                )
+            });
+            assert_eq!(
+                sdk_version,
+                pinned,
+                "fixture {} records sdk_version {sdk_version}, but package.json pins {pinned}",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "no fixtures were checked — {fixtures_dir} looks empty, so the pin is not actually enforced"
+        );
+    }
+
     /// Encodes each address to its XDR bytes — the exact sort key the
     /// reference SDK's `buildWithDelegatesEntry` uses for delegate nodes,
     /// and the key [`build_delegated_credentials`] mirrors.
