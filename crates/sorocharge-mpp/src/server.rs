@@ -22,7 +22,7 @@ use stellar_xdr::{
 };
 
 use crate::error::MppError;
-use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
+use crate::header::{build_www_authenticate_header, encode_base64url_jcs, ChallengeOptions};
 use crate::network::caip2_for_passphrase;
 use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
 use crate::types::{ChargeRequest, Credential, Payload, Receipt};
@@ -155,6 +155,10 @@ impl<'a> MppServer<'a> {
     /// own — this crate has no opinion on how challenge ids are generated
     /// or how the caller's challenge store keys them.
     ///
+    /// The optional `description`, `opaque`, and `digest` parameters are
+    /// written verbatim when `Some`. `opaque` carries server state through
+    /// the round trip; `digest` binds the request body to the challenge.
+    ///
     /// # Examples
     ///
     /// ```
@@ -210,6 +214,9 @@ impl<'a> MppServer<'a> {
     ///     "api.example.com",
     ///     &charge,
     ///     expires,
+    ///     None,
+    ///     None,
+    ///     None,
     /// )?;
     ///
     /// assert!(header.starts_with("Payment "));
@@ -229,6 +236,9 @@ impl<'a> MppServer<'a> {
         realm: &str,
         request: &ChargeRequest,
         expires: DateTime<Utc>,
+        description: Option<&str>,
+        opaque: Option<&str>,
+        digest: Option<&str>,
     ) -> Result<String, MppError> {
         let request_b64 = encode_base64url_jcs(request)?;
         Ok(build_www_authenticate_header(
@@ -236,6 +246,11 @@ impl<'a> MppServer<'a> {
             realm,
             &request_b64,
             Some(&expires.to_rfc3339()),
+            ChallengeOptions {
+                description,
+                opaque,
+                digest,
+            },
         ))
     }
 
@@ -428,6 +443,7 @@ impl<'a> MppServer<'a> {
                     transaction,
                     expected,
                     expires_at,
+                    current_time,
                     asset_contract,
                     amount,
                     recipient,
@@ -510,6 +526,7 @@ impl<'a> MppServer<'a> {
         transaction_b64: &str,
         expected: &ChargeRequest,
         expires_at: Option<DateTime<Utc>>,
+        current_time: DateTime<Utc>,
         asset_contract: Address,
         amount: i128,
         recipient: Address,
@@ -550,7 +567,7 @@ impl<'a> MppServer<'a> {
         // against expected.valid_until_ledger, so it has to be the real
         // value, not a placeholder.
         let seconds_until_expiry = expires_at
-            .map(|e| (e - Utc::now()).num_seconds().max(0) as u64)
+            .map(|e| (e - current_time).num_seconds().max(0) as u64)
             .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
         let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
         let valid_until_ledger =
@@ -982,6 +999,66 @@ mod tests {
         );
     }
 
+    /// Issue #479: `settle_pull_mode` must use the injected `current_time`
+    /// for `seconds_until_expiry`, not `Utc::now()`. With an injected time
+    /// far in the future (past the challenge expiry), the expiry check must
+    /// fire even though real wall-clock time hasn't advanced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_mode_expiry_check_uses_injected_current_time_not_utc_now() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x33; 32]);
+
+        let valid_until = CURRENT_LEDGER + 60;
+        let params = charge_params(&payer.address(), valid_until);
+        let entry = signed_entry(&params, &payer);
+
+        // Challenge expires 10 seconds from now (real time)
+        let expires = Utc::now() + ChronoDuration::seconds(10);
+        let max_time = u64::try_from(expires.timestamp()).expect("time");
+        let tx = build_unsponsored_transaction(
+            &params,
+            &entry,
+            account_id(&payer.address()),
+            SequenceNumber(ACCOUNT_SEQ_NUM),
+            200,
+            SorobanTransactionData::default(),
+            max_time,
+        )
+        .expect("unsponsored transaction");
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        });
+        let transaction = envelope
+            .to_xdr_base64(Limits::none())
+            .expect("encode envelope");
+
+        let expected = charge_request(false);
+        let mut credential = credential_for(&expected, Payload::Transaction { transaction });
+        credential.challenge.expires = Some(expires.to_rfc3339());
+
+        let server = MppServer::new(
+            &rpc_client,
+            &payer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        // Inject a current_time that is AFTER the challenge expiry. If settle_pull_mode
+        // used Utc::now() this test would be a race; with the injected clock it's
+        // deterministic: the challenge expiry check fires immediately.
+        let injected_time = expires + ChronoDuration::seconds(60);
+        let result = server
+            .settle_credential(&credential, &expected, injected_time, false)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::ChallengeExpired)),
+            "expected ChallengeExpired with injected time past expiry, got {result:?}"
+        );
+    }
+
     /// Regression test for the sibling fix: with no `expires` on the
     /// challenge, an unsponsored transaction whose `maxTime` exceeds the
     /// server's default 5-minute expiry window must be rejected rather than
@@ -1200,7 +1277,15 @@ mod tests {
             .with_timezone(&Utc);
 
         let header = server
-            .build_challenge_header("test-challenge", "api.example.com", &request, expires)
+            .build_challenge_header(
+                "test-challenge",
+                "api.example.com",
+                &request,
+                expires,
+                None,
+                None,
+                None,
+            )
             .expect("building a challenge header for a well-formed request must not fail");
 
         // The envelope the HTTP header carries: this is what a client's
@@ -1270,10 +1355,26 @@ mod tests {
         let request_a = charge_request(true);
         let request_b = charge_request(true);
         let header_a = server
-            .build_challenge_header("id-x", "api.example.com", &request_a, expires)
+            .build_challenge_header(
+                "id-x",
+                "api.example.com",
+                &request_a,
+                expires,
+                None,
+                None,
+                None,
+            )
             .expect("header a");
         let header_b = server
-            .build_challenge_header("id-x", "api.example.com", &request_b, expires)
+            .build_challenge_header(
+                "id-x",
+                "api.example.com",
+                &request_b,
+                expires,
+                None,
+                None,
+                None,
+            )
             .expect("header b");
         assert_eq!(
             header_a, header_b,
@@ -1306,7 +1407,15 @@ mod tests {
         let charge = charge_request(false);
         let expires = Utc::now() + ChronoDuration::minutes(5);
         let header = server
-            .build_challenge_header("test-id", "test.example", &charge, expires)
+            .build_challenge_header(
+                "test-id",
+                "test.example",
+                &charge,
+                expires,
+                None,
+                None,
+                None,
+            )
             .expect("build_challenge_header must succeed for a well-typed ChargeRequest");
 
         assert!(
@@ -1329,6 +1438,86 @@ mod tests {
             header.contains("realm=\"test.example\""),
             "header must echo the caller-supplied realm; got: {header}"
         );
+    }
+
+    /// Issue #478: `build_challenge_header` must emit `description`, `opaque`,
+    /// and `digest` when provided, and omit them when absent.
+    #[test]
+    fn build_challenge_header_emits_optional_params_when_provided() {
+        use crate::header::parse_payment_auth_params;
+
+        let rpc_client = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org:443")
+            .expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let charge = charge_request(false);
+        let expires = Utc::now() + ChronoDuration::minutes(5);
+
+        let header = server
+            .build_challenge_header(
+                "test-id",
+                "test.example",
+                &charge,
+                expires,
+                Some("Pay for API access"),
+                Some("opaque-server-token"),
+                Some("sha-256=deadbeef"),
+            )
+            .expect("build_challenge_header must succeed");
+
+        let params = parse_payment_auth_params(&header).expect("parse header");
+        assert_eq!(
+            params.get("description").map(String::as_str),
+            Some("Pay for API access")
+        );
+        assert_eq!(
+            params.get("opaque").map(String::as_str),
+            Some("opaque-server-token")
+        );
+        assert_eq!(
+            params.get("digest").map(String::as_str),
+            Some("sha-256=deadbeef")
+        );
+    }
+
+    #[test]
+    fn build_challenge_header_omits_optional_params_when_absent() {
+        use crate::header::parse_payment_auth_params;
+
+        let rpc_client = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org:443")
+            .expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let charge = charge_request(false);
+        let expires = Utc::now() + ChronoDuration::minutes(5);
+        let header = server
+            .build_challenge_header(
+                "test-id",
+                "test.example",
+                &charge,
+                expires,
+                None,
+                None,
+                None,
+            )
+            .expect("build_challenge_header must succeed");
+
+        let params = parse_payment_auth_params(&header).expect("parse header");
+        assert!(params.get("description").is_none());
+        assert!(params.get("opaque").is_none());
+        assert!(params.get("digest").is_none());
     }
 
     /// Audit regression for `settle_credential` (issue #234).
