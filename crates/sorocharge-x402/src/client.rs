@@ -86,10 +86,22 @@ impl X402Client {
         payer: sorocharge_signer::Address,
     ) -> Result<(PaymentRequirements, ChargeParams), X402Error> {
         let network = caip2_for_passphrase(network_passphrase)?;
+        // Filter to entries matching the scheme and network, then pick the
+        // one with the lowest amount (cheapest for the payer). When amounts
+        // are equal, preserve the server's original order (stable first-wins
+        // tie-break), so the client's behaviour is documented and predictable.
         let requirements = payment_required
             .accepts
             .iter()
-            .find(|r| r.scheme == "exact" && r.network == network)
+            .filter(|r| r.scheme == "exact" && r.network == network)
+            .min_by(|a, b| {
+                // Parse amounts for comparison; non-parseable amounts sort last
+                // so they're only picked if no valid option exists, in which
+                // case the parse error is surfaced below.
+                let amt_a = a.amount.parse::<i128>().unwrap_or(i128::MAX);
+                let amt_b = b.amount.parse::<i128>().unwrap_or(i128::MAX);
+                amt_a.cmp(&amt_b)
+            })
             .cloned()
             .ok_or(X402Error::NoAcceptablePaymentRequirements)?;
 
@@ -624,6 +636,119 @@ mod tests {
                 "{label}: no payment-bearing retry may be sent"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selects_cheapest_accepts_entry_among_matching_ones() {
+        // Build a PaymentRequired with two matching entries at different prices.
+        // The client must pick the cheaper one (amount=1000000), not the first (amount=42000000).
+        let expensive = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "42000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let cheap = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "1000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let required = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: crate::types::ResourceInfo {
+                url: "http://127.0.0.1/resource".to_string(),
+                description: None,
+                mime_type: None,
+            },
+            accepts: vec![expensive, cheap],
+            extensions: serde_json::Map::new(),
+        };
+
+        let resource = MockResource::spawn(required).await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await
+            .expect("payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let signature = resource.captured_signature();
+        let bytes = BASE64.decode(signature.trim()).expect("base64-decode");
+        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
+        assert_eq!(
+            payload.accepted.amount, "1000000",
+            "client must pick the cheapest matching entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selects_first_when_multiple_entries_have_equal_amounts() {
+        // Two entries with the same price; the first should be chosen (stable tie-break).
+        let first = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "5000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let second = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "5000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N".to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let required = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: crate::types::ResourceInfo {
+                url: "http://127.0.0.1/resource".to_string(),
+                description: None,
+                mime_type: None,
+            },
+            accepts: vec![first, second],
+            extensions: serde_json::Map::new(),
+        };
+
+        let resource = MockResource::spawn(required).await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await
+            .expect("payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let signature = resource.captured_signature();
+        let bytes = BASE64.decode(signature.trim()).expect("base64-decode");
+        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
+        assert_eq!(
+            payload.accepted.pay_to, PAY_TO,
+            "when amounts are equal, the first matching entry must be chosen"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

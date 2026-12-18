@@ -116,10 +116,11 @@ fn issue_challenge(state: &AppState) -> Response {
         NETWORK_PASSPHRASE.to_string(),
         MppServerConfig::default(),
     );
-    let header = match server.build_challenge_header(&id, REALM, &state.charge, expires) {
-        Ok(h) => h,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let header =
+        match server.build_challenge_header(&id, REALM, &state.charge, expires, None, None, None) {
+            Ok(h) => h,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     state
         .issued
         .lock()

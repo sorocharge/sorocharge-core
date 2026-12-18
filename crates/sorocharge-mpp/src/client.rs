@@ -683,6 +683,7 @@ mod tests {
             "test.example",
             &invalid_request_b64,
             Some(&expires_in(300)),
+            crate::header::ChallengeOptions::default(),
         );
 
         // Create a mock server that returns this specific challenge
@@ -1000,6 +1001,7 @@ mod tests {
             "test.example",
             &request_b64,
             Some(&expires_in(300)),
+            crate::header::ChallengeOptions::default(),
         );
 
         // Create a mock server that returns this challenge

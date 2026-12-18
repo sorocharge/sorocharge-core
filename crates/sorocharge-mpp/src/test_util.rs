@@ -322,6 +322,7 @@ async fn handle_resource(
             &state.realm,
             &request_b64,
             state.expires.as_deref(),
+            crate::header::ChallengeOptions::default(),
         );
         let mut out = HeaderMap::new();
         out.insert(

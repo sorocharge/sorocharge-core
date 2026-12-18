@@ -76,19 +76,53 @@ pub(crate) fn parse_payment_auth_params(
     Ok(params)
 }
 
+/// Optional parameters for `build_www_authenticate_header`.
+#[derive(Debug, Default)]
+pub(crate) struct ChallengeOptions<'a> {
+    /// Free-text description of the challenge, written as `description=`.
+    pub description: Option<&'a str>,
+    /// Server-defined opaque value threaded through the round trip, written
+    /// as `opaque=`. Callers use this to carry server state (e.g. a signed
+    /// nonce) without storing it server-side.
+    pub opaque: Option<&'a str>,
+    /// A digest that binds the request body to the challenge, written as
+    /// `digest=`. Absent here means the server does not bind a body.
+    pub digest: Option<&'a str>,
+}
+
+/// Escapes a header param value: replaces `\` with `\\` and `"` with `\"`
+/// so the value is safe to embed inside a `quoted-string`.
+fn escape_header_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Builds a `WWW-Authenticate: Payment ...` header value for a `"stellar"`
-/// `"charge"` challenge.
+/// `"charge"` challenge. The optional `description`, `opaque`, and `digest`
+/// parameters are written when present in `opts`.
 pub(crate) fn build_www_authenticate_header(
     id: &str,
     realm: &str,
     request_b64: &str,
     expires: Option<&str>,
+    opts: ChallengeOptions<'_>,
 ) -> String {
     let mut header = format!(
         "Payment id=\"{id}\", realm=\"{realm}\", method=\"stellar\", intent=\"charge\", request=\"{request_b64}\""
     );
     if let Some(expires) = expires {
-        header.push_str(&format!(", expires=\"{expires}\""));
+        header.push_str(&format!(", expires=\"{}\"", escape_header_value(expires)));
+    }
+    if let Some(description) = opts.description {
+        header.push_str(&format!(
+            ", description=\"{}\"",
+            escape_header_value(description)
+        ));
+    }
+    if let Some(opaque) = opts.opaque {
+        header.push_str(&format!(", opaque=\"{}\"", escape_header_value(opaque)));
+    }
+    if let Some(digest) = opts.digest {
+        header.push_str(&format!(", digest=\"{}\"", escape_header_value(digest)));
     }
     header
 }
@@ -148,6 +182,7 @@ mod tests {
             "api.example.com",
             "eyJhbW91bnQiOiIxMDAwIn0",
             Some("2025-01-15T12:05:00Z"),
+            ChallengeOptions::default(),
         );
         let params = parse_payment_auth_params(&header).unwrap();
         assert_eq!(params.get("id").unwrap(), "abc123");
@@ -156,6 +191,56 @@ mod tests {
         assert_eq!(params.get("intent").unwrap(), "charge");
         assert_eq!(params.get("request").unwrap(), "eyJhbW91bnQiOiIxMDAwIn0");
         assert_eq!(params.get("expires").unwrap(), "2025-01-15T12:05:00Z");
+        assert!(params.get("description").is_none());
+        assert!(params.get("opaque").is_none());
+        assert!(params.get("digest").is_none());
+    }
+
+    #[test]
+    fn build_with_optional_params_round_trips() {
+        let header = build_www_authenticate_header(
+            "id1",
+            "example.com",
+            "dGVzdA",
+            Some("2025-01-15T12:05:00Z"),
+            ChallengeOptions {
+                description: Some("Pay for access"),
+                opaque: Some("server-state-token"),
+                digest: Some("sha-256=abc123"),
+            },
+        );
+        let params = parse_payment_auth_params(&header).unwrap();
+        assert_eq!(
+            params.get("description").map(String::as_str),
+            Some("Pay for access")
+        );
+        assert_eq!(
+            params.get("opaque").map(String::as_str),
+            Some("server-state-token")
+        );
+        assert_eq!(
+            params.get("digest").map(String::as_str),
+            Some("sha-256=abc123")
+        );
+    }
+
+    #[test]
+    fn build_with_description_only_omits_opaque_and_digest() {
+        let header = build_www_authenticate_header(
+            "id2",
+            "example.com",
+            "dGVzdA",
+            None,
+            ChallengeOptions {
+                description: Some("hello"),
+                opaque: None,
+                digest: None,
+            },
+        );
+        let params = parse_payment_auth_params(&header).unwrap();
+        assert_eq!(params.get("description").map(String::as_str), Some("hello"));
+        assert!(params.get("opaque").is_none());
+        assert!(params.get("digest").is_none());
     }
 
     #[test]
