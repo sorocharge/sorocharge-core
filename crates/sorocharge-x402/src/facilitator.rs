@@ -695,7 +695,7 @@ mod tests {
         PaymentPayload, PaymentRequirements, StellarExtra, StellarPayload, VerifyRequest,
     };
     use sorocharge_signer::{build_charge_entry, sign_entry, ChargeParams, CredentialKind};
-    use stellar_xdr::{MuxedAccount, ReadXdr, TransactionV1Envelope, WriteXdr};
+    use stellar_xdr::{MuxedAccount, MuxedAccountMed25519, ReadXdr, TransactionV1Envelope, WriteXdr};
 
     const NETWORK: &str = "Test SDF Network ; September 2015";
     const CAIP2: &str = "stellar:testnet";
@@ -1160,6 +1160,60 @@ mod tests {
         assert_eq!(
             MIN_INCLUSION_BUFFER_STROOPS, 100,
             "the spec's minimum inclusion buffer is 100 stroops"
+        );
+    }
+
+    // ── Issue #502 — tx_source_matches ───────────────────────────────────
+
+    fn account_address(key_bytes: [u8; 32]) -> Address {
+        ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key_bytes))))
+    }
+
+    #[test]
+    fn tx_source_matches_plain_ed25519_matching_address() {
+        let key = [0x11u8; 32];
+        let address = account_address(key);
+        let source = MuxedAccount::Ed25519(Uint256(key));
+        assert!(
+            tx_source_matches(&source, &address),
+            "a plain Ed25519 source whose bytes equal the address must match"
+        );
+    }
+
+    #[test]
+    fn tx_source_matches_muxed_ed25519_matching_underlying_address() {
+        let key = [0x22u8; 32];
+        let address = account_address(key);
+        let source = MuxedAccount::MuxedEd25519(MuxedAccountMed25519 {
+            id: 999,
+            ed25519: Uint256(key),
+        });
+        assert!(
+            tx_source_matches(&source, &address),
+            "a muxed Ed25519 source must match if the underlying ed25519 key equals the address, regardless of mux id"
+        );
+    }
+
+    #[test]
+    fn tx_source_matches_returns_false_for_different_key() {
+        let key_a = [0x33u8; 32];
+        let key_b = [0x44u8; 32];
+        let address = account_address(key_a);
+        let source = MuxedAccount::Ed25519(Uint256(key_b));
+        assert!(
+            !tx_source_matches(&source, &address),
+            "a source whose key differs from the address must not match"
+        );
+    }
+
+    #[test]
+    fn tx_source_matches_returns_false_for_contract_address() {
+        use stellar_xdr::{ContractId, Hash as XdrHash};
+        let contract = ScAddress::Contract(ContractId(XdrHash([0xABu8; 32])));
+        let source = MuxedAccount::Ed25519(Uint256([0xABu8; 32]));
+        assert!(
+            !tx_source_matches(&source, &contract),
+            "a contract ScAddress must never match — only account addresses are valid payers"
         );
     }
 }

@@ -732,7 +732,9 @@ mod tests {
     use chrono::Duration as ChronoDuration;
     use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
     use stellar_xdr::{
-        AccountId, SequenceNumber, SorobanTransactionData, TransactionV1Envelope, VecM, WriteXdr,
+        AccountId, ScVal, SequenceNumber, SorobanAddressCredentials,
+        SorobanAddressCredentialsWithDelegates, SorobanTransactionData, TransactionV1Envelope,
+        VecM, WriteXdr,
     };
 
     use crate::header::encode_base64url_jcs;
@@ -1356,6 +1358,136 @@ mod tests {
             std::mem::discriminant(&sf),
             std::mem::discriminant(&vf),
             "SettlementFailed and VerificationFailed must be distinct MppError variants"
+        );
+    }
+
+    // ── Issue #501 — hex_decode_32 ────────────────────────────────────────
+
+    #[test]
+    fn hex_decode_32_accepts_valid_lowercase() {
+        let s = "a".repeat(64);
+        assert!(
+            hex_decode_32(&s).is_some(),
+            "a valid 64-char lowercase hex string must decode successfully"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_accepts_valid_uppercase() {
+        let s = "A".repeat(64);
+        assert!(
+            hex_decode_32(&s).is_some(),
+            "a valid 64-char uppercase hex string must decode successfully"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_produces_correct_bytes() {
+        let s = "00".repeat(32);
+        assert_eq!(hex_decode_32(&s), Some([0u8; 32]));
+
+        let s = "ff".repeat(32);
+        assert_eq!(hex_decode_32(&s), Some([0xffu8; 32]));
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_63_char_input() {
+        let s = "a".repeat(63);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "a 63-char string must be rejected (not a multiple of 2 bytes for 32 bytes)"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_65_char_input() {
+        let s = "a".repeat(65);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "a 65-char string must be rejected (too long for 32 bytes)"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_non_hex_chars() {
+        // 'g' is not a valid hex digit
+        let s = "g".repeat(64);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "non-hex characters in a 64-char string must cause rejection"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_multibyte_utf8_even_if_byte_length_is_64() {
+        // 'ÿ' is 2 bytes in UTF-8, so 32 repetitions → 64 bytes, but
+        // s.len() == 64 while the string is 32 unicode chars, all non-ASCII.
+        let s = "ÿ".repeat(32);
+        assert_eq!(
+            s.len(),
+            64,
+            "pre-condition: 32×'ÿ' must be 64 bytes in UTF-8"
+        );
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "multibyte UTF-8 chars that happen to yield 64 bytes must be rejected"
+        );
+    }
+
+    // ── Issue #503 — legacy_credential_fields ────────────────────────────
+
+    fn dummy_address_credentials(expiry: u32) -> SorobanAddressCredentials {
+        SorobanAddressCredentials {
+            address: Address::Account(account_id(&RECIPIENT.parse().expect("recipient"))),
+            nonce: 0,
+            signature_expiration_ledger: expiry,
+            signature: ScVal::Void,
+        }
+    }
+
+    #[test]
+    fn legacy_credential_fields_returns_address_and_expiry_for_address_variant() {
+        let expiry = 9999u32;
+        let creds = SorobanCredentials::Address(dummy_address_credentials(expiry));
+        let (addr, got_expiry) =
+            legacy_credential_fields(&creds).expect("Address variant must succeed");
+        assert_eq!(got_expiry, expiry);
+        assert_eq!(addr, dummy_address_credentials(expiry).address);
+    }
+
+    #[test]
+    fn legacy_credential_fields_rejects_address_v2() {
+        let creds = SorobanCredentials::AddressV2(dummy_address_credentials(0));
+        assert!(
+            matches!(legacy_credential_fields(&creds), Err(MppError::ForbiddenCredentialType)),
+            "AddressV2 must yield ForbiddenCredentialType"
+        );
+    }
+
+    #[test]
+    fn legacy_credential_fields_rejects_address_with_delegates() {
+        let creds = SorobanCredentials::AddressWithDelegates(
+            SorobanAddressCredentialsWithDelegates {
+                address_credentials: dummy_address_credentials(0),
+                delegates: vec![].try_into().unwrap(),
+            },
+        );
+        assert!(
+            matches!(legacy_credential_fields(&creds), Err(MppError::ForbiddenCredentialType)),
+            "AddressWithDelegates must yield ForbiddenCredentialType"
+        );
+    }
+
+    #[test]
+    fn legacy_credential_fields_rejects_source_account() {
+        let creds = SorobanCredentials::SourceAccount;
+        assert!(
+            matches!(legacy_credential_fields(&creds), Err(MppError::ForbiddenCredentialType)),
+            "SourceAccount must yield ForbiddenCredentialType"
         );
     }
 }

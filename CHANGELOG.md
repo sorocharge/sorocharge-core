@@ -9,6 +9,10 @@ bump may break the API.
 
 ### Added
 
+- Unit tests for `tx_source_matches` in `sorocharge-x402`'s facilitator,
+  covering plain `Ed25519`, muxed `MuxedEd25519` (any mux id), a non-matching
+  key, and a contract `ScAddress` (must always return `false`).
+
 - `sorocharge_signer::verify_delegated_threshold`, which enforces a
   threshold across a delegated-signer entry's signatures. `verify_entry`
   can only prove that one signature is genuine; callers that need the

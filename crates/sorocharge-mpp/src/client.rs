@@ -359,12 +359,17 @@ impl<'a> MppClient<'a> {
                 .map_err(|_| MppError::InvalidChargeRequest {
                     reason: format!("invalid currency address: {}", charge_request.currency),
                 })?;
-        let amount = charge_request
+        let amount: i128 = charge_request
             .amount
             .parse()
             .map_err(|_| MppError::InvalidChargeRequest {
                 reason: format!("invalid amount: {}", charge_request.amount),
             })?;
+        if amount <= 0 {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!("amount must be positive, got {amount}"),
+            });
+        }
         let recipient =
             charge_request
                 .recipient
@@ -1036,5 +1041,74 @@ mod tests {
             matches!(result, Err(MppError::UnsupportedNetwork { ref network }) if network == unknown_network),
             "expected UnsupportedNetwork with network '{unknown_network}', got {result:?}"
         );
+    }
+
+    /// Issue #500: a challenge whose `amount` is "0" must be rejected as
+    /// `InvalidChargeRequest` before any signing or RPC call, consistent with
+    /// x402's `filter(|amount| *amount > 0)` guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_amount_challenge_is_rejected_as_invalid_charge_request() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let zero_charge = ChargeRequest {
+            amount: "0".to_string(),
+            currency: ASSET_CONTRACT.to_string(),
+            recipient: RECIPIENT.to_string(),
+            description: None,
+            external_id: None,
+            method_details: MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer: true,
+            },
+        };
+        let resource = MockResource::spawn(zero_charge, Some(expires_in(300))).await;
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::InvalidChargeRequest { ref reason }) if reason.contains("positive")),
+            "expected InvalidChargeRequest for amount=0, got {result:?}"
+        );
+        // getLatestLedger is called before amount validation; no signing or
+        // simulation should follow.
+        assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
+    }
+
+    /// Issue #500: a challenge whose `amount` is "-1" must be rejected as
+    /// `InvalidChargeRequest`, consistent with the zero case above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negative_amount_challenge_is_rejected_as_invalid_charge_request() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let negative_charge = ChargeRequest {
+            amount: "-1".to_string(),
+            currency: ASSET_CONTRACT.to_string(),
+            recipient: RECIPIENT.to_string(),
+            description: None,
+            external_id: None,
+            method_details: MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer: true,
+            },
+        };
+        let resource = MockResource::spawn(negative_charge, Some(expires_in(300))).await;
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::InvalidChargeRequest { ref reason }) if reason.contains("positive")),
+            "expected InvalidChargeRequest for amount=-1, got {result:?}"
+        );
+        assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
     }
 }
