@@ -48,6 +48,11 @@ async fn retry_get<T: reqwest::IntoUrl + Clone>(
 pub struct MppClient<'a> {
     http: reqwest::Client,
     rpc: &'a stellar_rpc_client::Client,
+    /// When `Some`, realms in this set are accepted regardless of the request
+    /// URL host. This lets callers allow a trusted intermediary domain. When
+    /// `None` (the default), only realms whose host matches the request URL
+    /// host are accepted.
+    allowed_realms: Option<std::collections::HashSet<String>>,
 }
 
 impl<'a> MppClient<'a> {
@@ -81,7 +86,25 @@ impl<'a> MppClient<'a> {
             .map_err(|e| MppError::HttpRequestFailed {
                 reason: e.to_string(),
             })?;
-        Ok(Self { http, rpc })
+        Ok(Self {
+            http,
+            rpc,
+            allowed_realms: None,
+        })
+    }
+
+    /// Returns a new client with an explicit set of realm origins that are
+    /// accepted regardless of the request URL host. Each entry must be a full
+    /// origin (e.g. `"https://pay.example.com"`). Useful when the payment
+    /// endpoint is served from a different host than the resource endpoint, and
+    /// that other host is trusted.
+    #[must_use]
+    pub fn with_allowed_realms(
+        mut self,
+        realms: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_realms = Some(realms.into_iter().map(Into::into).collect());
+        self
     }
 
     /// Performs the full MPP client flow against `url`: `GET`, decode the
@@ -157,7 +180,7 @@ impl<'a> MppClient<'a> {
     /// #         .encode(serde_json::to_vec(&charge)?);
     /// #     let expires = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
     /// #     let challenge = format!(
-    /// #         "Payment id=\"example\", realm=\"api.example.com\", method=\"stellar\", \
+    /// #         "Payment id=\"example\", realm=\"http://{addr}\", method=\"stellar\", \
     /// #          intent=\"charge\", request=\"{request}\", expires=\"{expires}\""
     /// #     );
     /// #
@@ -285,6 +308,37 @@ impl<'a> MppClient<'a> {
                 reason: "missing \"realm\"".to_string(),
             })?
             .clone();
+
+        // Guard against a rogue server redirecting a payment to a different
+        // host by checking realm against the URL we actually fetched. A realm
+        // that doesn't match the request origin means the server is claiming
+        // authority it doesn't have.
+        {
+            let request_host = reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned));
+            let realm_host = reqwest::Url::parse(&realm)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned));
+            let allowed = self
+                .allowed_realms
+                .as_ref()
+                .map(|set| set.contains(&realm))
+                .unwrap_or(false);
+            if !allowed {
+                match (request_host, realm_host) {
+                    (Some(req), Some(rlm)) if req == rlm => {}
+                    _ => {
+                        return Err(MppError::InvalidChallenge {
+                            reason: format!(
+                                "realm \"{realm}\" does not match request URL \"{url}\""
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         let method = params
             .get("method")
             .ok_or_else(|| MppError::InvalidChallenge {
@@ -677,10 +731,14 @@ mod tests {
         let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
         let signer = TestSigner::from_seed([0x44; 32]);
 
-        // Build a challenge header with the invalid request field
+        // Bind first so we know the address before building the challenge header.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Build a challenge header with the invalid request field, using the
+        // actual server origin as realm so the realm-vs-host check passes.
         let challenge_header = crate::header::build_www_authenticate_header(
             "test-challenge",
-            "test.example",
+            &format!("http://{addr}"),
             &invalid_request_b64,
             Some(&expires_in(300)),
         );
@@ -706,8 +764,6 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, mock_router).await.unwrap();
         });
@@ -802,8 +858,12 @@ mod tests {
             })
             .unwrap(),
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Use the actual server origin as realm so the realm-vs-host check passes
+        // and the test reaches the "missing method" check it's validating.
         let challenge_header = format!(
-            "Payment id=\"test-challenge\", realm=\"test.example\", intent=\"charge\", request=\"{request_b64}\""
+            "Payment id=\"test-challenge\", realm=\"http://{addr}\", intent=\"charge\", request=\"{request_b64}\""
         );
 
         // Create a mock server that returns this malformed challenge
@@ -827,8 +887,6 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, mock_router).await.unwrap();
         });
@@ -865,8 +923,12 @@ mod tests {
             })
             .unwrap(),
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Use the actual server origin as realm so the realm-vs-host check passes
+        // and the test reaches the unsupported-method check it's validating.
         let challenge_header = format!(
-            "Payment id=\"test-challenge\", realm=\"test.example\", method=\"example\", intent=\"charge\", request=\"{request_b64}\""
+            "Payment id=\"test-challenge\", realm=\"http://{addr}\", method=\"example\", intent=\"charge\", request=\"{request_b64}\""
         );
 
         // Create a mock server that returns this challenge
@@ -890,8 +952,6 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, mock_router).await.unwrap();
         });
@@ -995,9 +1055,12 @@ mod tests {
             },
         };
         let request_b64 = crate::header::encode_base64url_jcs(&charge_request).unwrap();
+        // Bind first so we know the address before building the challenge header.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let challenge_header = crate::header::build_www_authenticate_header(
             "test-challenge",
-            "test.example",
+            &format!("http://{addr}"),
             &request_b64,
             Some(&expires_in(300)),
         );
@@ -1023,8 +1086,6 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, mock_router).await.unwrap();
         });
@@ -1037,4 +1098,101 @@ mod tests {
             "expected UnsupportedNetwork with network '{unknown_network}', got {result:?}"
         );
     }
+
+    // Issue #480: MppClient must reject challenges whose realm host does not
+    // match the host of the URL being fetched.
+
+    async fn spawn_challenge_server(realm: String) -> (String, std::net::SocketAddr) {
+        let charge_request_obj = charge_request(true);
+        let request_b64 = crate::header::encode_base64url_jcs(&charge_request_obj).unwrap();
+        let challenge_header = crate::header::build_www_authenticate_header(
+            "test-challenge",
+            &realm,
+            &request_b64,
+            Some(&expires_in(300)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/resource",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let ch = challenge_header.clone();
+                async move {
+                    if headers.get(axum::http::header::AUTHORIZATION).is_none()
+                        && headers.get("payment-authorization").is_none()
+                    {
+                        let mut out = axum::http::HeaderMap::new();
+                        out.insert(
+                            axum::http::header::WWW_AUTHENTICATE,
+                            axum::http::HeaderValue::from_str(&ch).unwrap(),
+                        );
+                        return (axum::http::StatusCode::PAYMENT_REQUIRED, out).into_response();
+                    }
+                    (axum::http::StatusCode::OK, "paid\n").into_response()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let url = format!("http://{addr}/resource");
+        (url, addr)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn realm_matching_host_is_accepted() {
+        // MockResource now sets realm = "http://{addr}" which matches the server
+        // host, so the realm check passes without an override.
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+        let resource = MockResource::spawn(charge_request(true), Some(expires_in(300))).await;
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+        assert!(result.is_ok(), "matching realm must succeed, got {result:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn realm_mismatching_host_is_rejected() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        // Server is at 127.0.0.1:{port} but claims realm "https://pay.other.example"
+        let (url, _addr) =
+            spawn_challenge_server("https://pay.other.example".to_string()).await;
+        let result = client.get_with_payment(&url, &signer, NETWORK).await;
+        assert!(
+            matches!(result, Err(MppError::InvalidChallenge { ref reason }) if reason.contains("realm")),
+            "mismatching realm must return InvalidChallenge, got {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn allowed_realm_bypasses_host_check() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5))
+            .expect("client")
+            .with_allowed_realms(["https://pay.other.example"]);
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        // Server is at 127.0.0.1:{port} and claims realm "https://pay.other.example"
+        // which is in the allowed set, so the host check should be bypassed.
+        let (url, _addr) =
+            spawn_challenge_server("https://pay.other.example".to_string()).await;
+        let result = client.get_with_payment(&url, &signer, NETWORK).await;
+        // Should reach the network check and fail there (stellar:testnet != our NETWORK
+        // passphrase maps to stellar:testnet, so actually this should succeed).
+        // The important thing is it does NOT fail with InvalidChallenge about realm.
+        assert!(
+            !matches!(result, Err(MppError::InvalidChallenge { ref reason }) if reason.contains("realm")),
+            "allowed realm must not be rejected for realm mismatch, got {result:?}"
+        );
+    }
+
 }
