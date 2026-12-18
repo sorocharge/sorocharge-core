@@ -275,10 +275,18 @@ pub(crate) struct MockResourceState {
 
 impl MockResource {
     pub(crate) async fn spawn(charge: ChargeRequest, expires: Option<String>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral localhost port");
+        let addr = listener.local_addr().expect("read the bound address");
+        let base_url = format!("http://{addr}/");
+        // Use the actual bound address as the realm so the client's
+        // realm-vs-host check passes without an explicit override.
+        let realm = format!("http://{addr}");
         let state = Arc::new(MockResourceState {
             charge,
             id: "test-challenge".to_string(),
-            realm: "test.example".to_string(),
+            realm,
             expires,
             captured: Mutex::new(None),
             requests: Mutex::new(0),
@@ -286,7 +294,12 @@ impl MockResource {
         let router = Router::new()
             .route("/resource", get(handle_resource))
             .with_state(state.clone());
-        let url = format!("{}resource", serve(router).await);
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("mock resource server");
+        });
+        let url = format!("{base_url}resource");
         Self { url, state }
     }
 

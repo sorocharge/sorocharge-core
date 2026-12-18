@@ -37,6 +37,12 @@ const DEFAULT_MAX_TRANSACTION_FEE_STROOPS: i64 = 50_000;
 /// The spec's required minimum inclusion buffer added to the simulated
 /// resource fee.
 pub const MIN_INCLUSION_BUFFER_STROOPS: i64 = 100;
+/// How long, in seconds, the latest-ledger sequence number is cached before
+/// a fresh `getLatestLedger` RPC call is made. One ledger close time (5 s)
+/// is a reasonable default: a cached value is never stale enough to cause
+/// the `ExpirationExceedsAllowance` check inside `verify_entry` to disagree
+/// with a fresh fetch.
+const DEFAULT_LEDGER_CACHE_TTL_SECS: u64 = 5;
 
 /// Facilitator configuration: the fee-safety ceiling and inclusion buffer
 /// the spec makes an operator-configurable circuit breaker rather than a
@@ -50,15 +56,20 @@ pub const MIN_INCLUSION_BUFFER_STROOPS: i64 = 100;
 /// let config = FacilitatorConfig {
 ///     max_transaction_fee_stroops: 100_000,
 ///     inclusion_buffer_stroops: 200,
+///     ledger_cache_ttl_secs: 10,
 /// };
 ///
 /// assert_eq!(config.max_transaction_fee_stroops, 100_000);
 /// assert_eq!(config.inclusion_buffer_stroops, 200);
+/// assert_eq!(config.ledger_cache_ttl_secs, 10);
 /// ```
 #[derive(Debug, Clone)]
 pub struct FacilitatorConfig {
     pub max_transaction_fee_stroops: i64,
     pub inclusion_buffer_stroops: i64,
+    /// How long, in seconds, to reuse a `getLatestLedger` result before
+    /// fetching a fresh one. Defaults to [`DEFAULT_LEDGER_CACHE_TTL_SECS`].
+    pub ledger_cache_ttl_secs: u64,
 }
 
 impl Default for FacilitatorConfig {
@@ -66,6 +77,7 @@ impl Default for FacilitatorConfig {
         Self {
             max_transaction_fee_stroops: DEFAULT_MAX_TRANSACTION_FEE_STROOPS,
             inclusion_buffer_stroops: MIN_INCLUSION_BUFFER_STROOPS,
+            ledger_cache_ttl_secs: DEFAULT_LEDGER_CACHE_TTL_SECS,
         }
     }
 }
@@ -85,6 +97,9 @@ pub struct Facilitator<'a> {
     signer: &'a dyn Signer,
     network_passphrase: String,
     config: FacilitatorConfig,
+    /// Cached `(ledger_sequence, fetched_at)` so settle calls skip a round trip
+    /// when the cached value is still within [`FacilitatorConfig::ledger_cache_ttl_secs`].
+    ledger_cache: std::sync::Mutex<Option<(u32, std::time::Instant)>>,
 }
 
 impl<'a> Facilitator<'a> {
@@ -137,6 +152,7 @@ impl<'a> Facilitator<'a> {
             signer,
             network_passphrase,
             config,
+            ledger_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -144,17 +160,46 @@ impl<'a> Facilitator<'a> {
         self.signer.address()
     }
 
-    /// Decodes and structurally validates a payment, without touching
-    /// chain state beyond a read-only simulation. Returns the parsed
-    /// transaction pieces alongside the `ChargeParams` a caller can hand to
-    /// `sorocharge_signer::verify_entry` — which this function has already
-    /// called once, so a passing return here already carries a verified
-    /// signature.
-    async fn validate(
+    /// Returns the latest ledger sequence, using the cache when the cached
+    /// value is still within `config.ledger_cache_ttl_secs`.
+    async fn get_current_ledger(&self) -> Result<u32, X402Error> {
+        let ttl = std::time::Duration::from_secs(self.config.ledger_cache_ttl_secs);
+        let cached = {
+            let guard = self.ledger_cache.lock().unwrap();
+            *guard
+        };
+        if let Some((seq, fetched_at)) = cached {
+            if fetched_at.elapsed() < ttl {
+                return Ok(seq);
+            }
+        }
+        let latest = self
+            .rpc
+            .get_latest_ledger()
+            .await
+            .map_err(|e| X402Error::RpcFailed {
+                reason: e.to_string(),
+            })?;
+        let seq = latest.sequence;
+        {
+            let mut guard = self.ledger_cache.lock().unwrap();
+            *guard = Some((seq, std::time::Instant::now()));
+        }
+        Ok(seq)
+    }
+
+    /// Decodes and structurally validates a payment without running a
+    /// simulation. Checks the x402 version, scheme, network, and that the
+    /// accepted payment terms echo the payment requirements exactly. Also
+    /// fetches the current ledger (using the per-instance cache) and verifies
+    /// the authorization-entry signature. Returns the transaction envelope
+    /// alongside the parsed transaction pieces and `ChargeParams`.
+    async fn validate_core(
         &self,
         request: &VerifyRequest,
     ) -> Result<
         (
+            TransactionEnvelope,
             stellar_xdr::Transaction,
             stellar_xdr::SorobanAuthorizationEntry,
             ChargeParams,
@@ -179,6 +224,36 @@ impl<'a> Facilitator<'a> {
                     .to_string(),
             });
         }
+        // The accepted block must echo the same deal terms as paymentRequirements.
+        // A facilitator that skips these checks can be tricked into verifying a
+        // payment for a different amount, asset, recipient, or timeout window.
+        if request.payment_payload.accepted.amount != request.payment_requirements.amount {
+            return Err(X402Error::InvalidPaymentPayload {
+                reason: "payload.accepted.amount does not match paymentRequirements.amount"
+                    .to_string(),
+            });
+        }
+        if request.payment_payload.accepted.asset != request.payment_requirements.asset {
+            return Err(X402Error::InvalidPaymentPayload {
+                reason: "payload.accepted.asset does not match paymentRequirements.asset"
+                    .to_string(),
+            });
+        }
+        if request.payment_payload.accepted.pay_to != request.payment_requirements.pay_to {
+            return Err(X402Error::InvalidPaymentPayload {
+                reason: "payload.accepted.payTo does not match paymentRequirements.payTo"
+                    .to_string(),
+            });
+        }
+        if request.payment_payload.accepted.max_timeout_seconds
+            != request.payment_requirements.max_timeout_seconds
+        {
+            return Err(X402Error::InvalidPaymentPayload {
+                reason: "payload.accepted.maxTimeoutSeconds does not match paymentRequirements.maxTimeoutSeconds"
+                    .to_string(),
+            });
+        }
+
         let expected_network = caip2_for_passphrase(&self.network_passphrase)?;
         if request.payment_requirements.network != expected_network {
             return Err(X402Error::UnsupportedNetwork {
@@ -244,14 +319,7 @@ impl<'a> Facilitator<'a> {
             });
         }
 
-        let current_ledger = self
-            .rpc
-            .get_latest_ledger()
-            .await
-            .map_err(|e| X402Error::RpcFailed {
-                reason: e.to_string(),
-            })?
-            .sequence;
+        let current_ledger = self.get_current_ledger().await?;
 
         // The spec: "the auth entry expiration ledger MUST NOT exceed
         // currentLedger + ceil(maxTimeoutSeconds / estimatedLedgerSeconds)."
@@ -286,6 +354,28 @@ impl<'a> Facilitator<'a> {
         .map_err(|e| X402Error::InvalidPaymentPayload {
             reason: e.to_string(),
         })?;
+
+        Ok((envelope, tx, auth_entry, params))
+    }
+
+    /// Decodes and structurally validates a payment, without touching
+    /// chain state beyond a read-only simulation. Returns the parsed
+    /// transaction pieces alongside the `ChargeParams` a caller can hand to
+    /// `sorocharge_signer::verify_entry` — which this function has already
+    /// called once, so a passing return here already carries a verified
+    /// signature.
+    async fn validate(
+        &self,
+        request: &VerifyRequest,
+    ) -> Result<
+        (
+            stellar_xdr::Transaction,
+            stellar_xdr::SorobanAuthorizationEntry,
+            ChargeParams,
+        ),
+        X402Error,
+    > {
+        let (envelope, tx, auth_entry, params) = self.validate_core(request).await?;
 
         let simulation = self
             .rpc
@@ -464,7 +554,10 @@ impl<'a> Facilitator<'a> {
     /// ```
     pub async fn settle(&self, request: &SettleRequest) -> Result<SettlementResponse, X402Error> {
         let network = request.payment_requirements.network.clone();
-        let (tx, _auth_entry, params) = match self.validate(request).await {
+        // Use validate_core (no simulation) — settle runs its own settle-time
+        // simulation below, so the validate-time simulation would be a redundant
+        // round trip.
+        let (_envelope, tx, _auth_entry, params) = match self.validate_core(request).await {
             Ok(v) => v,
             Err(e) => {
                 return Ok(SettlementResponse {
@@ -989,14 +1082,13 @@ mod tests {
             rpc.methods(),
             vec![
                 "getLatestLedger".to_string(),
-                "simulateTransaction".to_string(),
                 "getLedgerEntries".to_string(),
                 "simulateTransaction".to_string(),
                 "sendTransaction".to_string(),
                 "getTransaction".to_string(),
             ],
-            "settlement must resolve the latest ledger and simulate during validation, \
-             then read the facilitator account, re-simulate, submit, and poll"
+            "settlement must resolve the latest ledger (validate_core, no simulation), \
+             then read the facilitator account, simulate once for resource data, submit, and poll"
         );
 
         let submitted = rpc.submitted_transactions();
@@ -1160,6 +1252,157 @@ mod tests {
         assert_eq!(
             MIN_INCLUSION_BUFFER_STROOPS, 100,
             "the spec's minimum inclusion buffer is 100 stroops"
+        );
+    }
+
+    // Issue #474: validate must check that payload.accepted echoes the same
+    // deal terms as paymentRequirements.  Each field gets its own test so
+    // the specific rejection reason is easy to diagnose.
+
+    async fn facilitator_rejecting_mismatched_accepted<F>(
+        mutate: F,
+    ) -> X402Error
+    where
+        F: Fn(&mut VerifyRequest),
+    {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let mut request = request_for(&params, &payer);
+        mutate(&mut request);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+        facilitator
+            .validate_core(&request)
+            .await
+            .expect_err("validate_core must reject the mismatched request")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_amount() {
+        let err = facilitator_rejecting_mismatched_accepted(|r| {
+            r.payment_payload.accepted.amount = "9999999".to_string();
+        })
+        .await;
+        match err {
+            X402Error::InvalidPaymentPayload { reason } => {
+                assert!(
+                    reason.contains("amount"),
+                    "error should mention 'amount', got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_asset() {
+        let err = facilitator_rejecting_mismatched_accepted(|r| {
+            // Use a different (but structurally valid) contract address.
+            r.payment_payload.accepted.asset =
+                "CBQHNAXSI55GX43VMVNEFJEGJY654XUAAIEV65JYEIYYE3UXQF74ZE5R".to_string();
+        })
+        .await;
+        match err {
+            X402Error::InvalidPaymentPayload { reason } => {
+                assert!(
+                    reason.contains("asset"),
+                    "error should mention 'asset', got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_pay_to() {
+        let err = facilitator_rejecting_mismatched_accepted(|r| {
+            r.payment_payload.accepted.pay_to =
+                "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7".to_string();
+        })
+        .await;
+        match err {
+            X402Error::InvalidPaymentPayload { reason } => {
+                assert!(
+                    reason.contains("payTo"),
+                    "error should mention 'payTo', got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_max_timeout_seconds() {
+        let err = facilitator_rejecting_mismatched_accepted(|r| {
+            r.payment_payload.accepted.max_timeout_seconds = 9999;
+        })
+        .await;
+        match err {
+            X402Error::InvalidPaymentPayload { reason } => {
+                assert!(
+                    reason.contains("maxTimeoutSeconds"),
+                    "error should mention 'maxTimeoutSeconds', got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+        }
+    }
+
+    // Issue #475: settle must call validate_core (no simulation) and therefore
+    // issue one fewer RPC round trip than the old code that called validate.
+    // The existing `settle_rebuilds_with_the_facilitators_account_sequence_and_fee`
+    // test already pins the five-step sequence after the fix above, so here
+    // we also check the cache: a second settle reuses the cached ledger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_reuses_cached_ledger_on_second_call() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        // Use a very long TTL so the cache always hits on the second call.
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig {
+                ledger_cache_ttl_secs: 3600,
+                ..FacilitatorConfig::default()
+            },
+        );
+
+        let r1 = facilitator.settle(&request).await.expect("first settle");
+        assert!(r1.success);
+        let methods_after_first = rpc.methods();
+        let ledger_fetches_after_first = methods_after_first
+            .iter()
+            .filter(|m| m.as_str() == "getLatestLedger")
+            .count();
+        assert_eq!(
+            ledger_fetches_after_first, 1,
+            "first settle must fetch the ledger exactly once"
+        );
+
+        let r2 = facilitator.settle(&request).await.expect("second settle");
+        assert!(r2.success);
+        let methods_after_second = rpc.methods();
+        let ledger_fetches_after_second = methods_after_second
+            .iter()
+            .filter(|m| m.as_str() == "getLatestLedger")
+            .count();
+        assert_eq!(
+            ledger_fetches_after_second, 1,
+            "second settle must reuse the cached ledger and not fetch again"
         );
     }
 }

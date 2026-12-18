@@ -216,6 +216,15 @@ impl X402Client {
         let payment_required = decode_header_json::<PaymentRequired>(header_value)
             .map_err(|reason| X402Error::InvalidPaymentRequired { reason })?;
 
+        if payment_required.x402_version != 2 {
+            return Err(X402Error::InvalidPaymentRequired {
+                reason: format!(
+                    "unsupported x402Version {}: this client implements version 2 only",
+                    payment_required.x402_version
+                ),
+            });
+        }
+
         let (requirements, mut params) = Self::select_requirements_and_params(
             &payment_required,
             network_passphrase,
@@ -644,6 +653,68 @@ mod tests {
         assert!(
             matches!(result, Err(X402Error::HttpRequestFailed { .. })),
             "expected HttpRequestFailed, got {result:?}"
+        );
+    }
+
+    // Issue #473: the client must reject PaymentRequired responses whose
+    // x402Version is not 2 before building or sending any payment credential.
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_payment_required_with_x402_version_1() {
+        let mut pr = payment_required("stellar:testnet");
+        pr.x402_version = 1;
+        let resource = MockResource::spawn(pr).await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await;
+
+        assert!(
+            matches!(result, Err(X402Error::InvalidPaymentRequired { .. })),
+            "expected InvalidPaymentRequired for version 1, got {result:?}"
+        );
+        assert_eq!(
+            resource.request_count(),
+            1,
+            "no payment-bearing retry may be sent for an unsupported version"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepts_payment_required_with_x402_version_2() {
+        let resource = MockResource::spawn(payment_required("stellar:testnet")).await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await;
+
+        assert!(result.is_ok(), "version 2 must succeed, got {result:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_payment_required_with_x402_version_3() {
+        let mut pr = payment_required("stellar:testnet");
+        pr.x402_version = 3;
+        let resource = MockResource::spawn(pr).await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await;
+
+        assert!(
+            matches!(result, Err(X402Error::InvalidPaymentRequired { .. })),
+            "expected InvalidPaymentRequired for version 3, got {result:?}"
+        );
+        assert_eq!(
+            resource.request_count(),
+            1,
+            "no payment-bearing retry may be sent for an unsupported version"
         );
     }
 }
