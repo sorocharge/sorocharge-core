@@ -1,9 +1,8 @@
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
-    AccountId, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization,
-    HashIdPreimageSorobanAuthorizationWithAddress, Limits, PublicKey, ScAddress, ScBytes, ScMap,
-    ScMapEntry, ScSymbol, ScVal, ScVec, SorobanAddressCredentialsWithDelegates,
-    SorobanAuthorizationEntry, SorobanCredentials, Uint256, VecM, WriteXdr,
+    AccountId, Hash, Limits, PublicKey, ScAddress, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal,
+    ScVec, SorobanAddressCredentialsWithDelegates, SorobanAuthorizationEntry, SorobanCredentials,
+    Uint256, VecM, WriteXdr,
 };
 
 use stellar_xdr::SorobanAuthorizedInvocation;
@@ -128,6 +127,27 @@ pub trait Signer: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedEntry(pub(crate) SorobanAuthorizationEntry);
 
+impl serde::Serialize for SignedEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use stellar_xdr::WriteXdr as _;
+        let b64 = self
+            .0
+            .to_xdr_base64(Limits::none())
+            .map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&b64)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SignedEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use stellar_xdr::ReadXdr as _;
+        let b64 = String::deserialize(deserializer)?;
+        let entry = SorobanAuthorizationEntry::from_xdr_base64(&b64, Limits::none())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self(entry))
+    }
+}
+
 impl SignedEntry {
     /// The wrapped `SorobanAuthorizationEntry`, ready to attach to an
     /// `InvokeHostFunction` operation.
@@ -247,44 +267,78 @@ pub(crate) fn credential_preimage_fields(
     }
 }
 
+/// An `io::Write` adapter that feeds bytes into a `sha2::Sha256` hasher.
+/// Used by [`signing_payload`] to XDR-encode the `HashIdPreimage` directly
+/// into the hasher without allocating an intermediate `Vec<u8>`.
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The sha256 digest of the entry's `HashIdPreimage` — the payload every
 /// credential's signature (top-level or delegate) is computed over. Shared
 /// by `sign_entry` (which signs it) and `verify_entry` (which checks
 /// signatures against it), so the two can never reconstruct it differently.
+///
+/// The preimage fields are written directly into a `sha2::Sha256` hasher via
+/// `WriteXdr` on a `Limited<Sha256Writer>`, field by field, so `root_invocation`
+/// is never cloned. On a typical charge entry the invocation subtree is a single
+/// node, but a deeply-nested tree would otherwise clone every node on each call.
 pub(crate) fn signing_payload(
     credentials: &SorobanCredentials,
     root_invocation: &SorobanAuthorizedInvocation,
     network_passphrase: &str,
 ) -> Result<[u8; 32], SorochargeError> {
+    use stellar_xdr::{EnvelopeType, Limited};
+
     let (nonce, signature_expiration_ledger, address_bound_to) =
         credential_preimage_fields(credentials)?;
     let network_id = compute_network_id(network_passphrase);
 
-    let preimage = match address_bound_to {
-        None => HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id,
-            nonce,
-            signature_expiration_ledger,
-            invocation: root_invocation.clone(),
-        }),
-        Some(address) => HashIdPreimage::SorobanAuthorizationWithAddress(
-            HashIdPreimageSorobanAuthorizationWithAddress {
-                network_id,
-                nonce,
-                signature_expiration_ledger,
-                address,
-                invocation: root_invocation.clone(),
-            },
-        ),
+    let mut w = Limited::new(Sha256Writer(Sha256::new()), Limits::none());
+
+    let xdr_err = |e| SorochargeError::XdrEncodingFailed {
+        reason: format!("failed to encode HashIdPreimage: {e}"),
     };
 
-    let preimage_bytes =
-        preimage
-            .to_xdr(Limits::none())
-            .map_err(|e| SorochargeError::XdrEncodingFailed {
-                reason: format!("failed to encode HashIdPreimage: {e}"),
-            })?;
-    Ok(Sha256::digest(&preimage_bytes).into())
+    // Write each field of HashIdPreimage directly into the hasher, avoiding a
+    // clone of root_invocation. The XDR format is: EnvelopeType discriminant
+    // (u32) followed by the struct fields in declaration order.
+    match address_bound_to {
+        None => {
+            EnvelopeType::SorobanAuthorization
+                .write_xdr(&mut w)
+                .map_err(xdr_err)?;
+            network_id.write_xdr(&mut w).map_err(xdr_err)?;
+            nonce.write_xdr(&mut w).map_err(xdr_err)?;
+            signature_expiration_ledger
+                .write_xdr(&mut w)
+                .map_err(xdr_err)?;
+            root_invocation.write_xdr(&mut w).map_err(xdr_err)?;
+        }
+        Some(address) => {
+            EnvelopeType::SorobanAuthorizationWithAddress
+                .write_xdr(&mut w)
+                .map_err(xdr_err)?;
+            network_id.write_xdr(&mut w).map_err(xdr_err)?;
+            nonce.write_xdr(&mut w).map_err(xdr_err)?;
+            signature_expiration_ledger
+                .write_xdr(&mut w)
+                .map_err(xdr_err)?;
+            address.write_xdr(&mut w).map_err(xdr_err)?;
+            root_invocation.write_xdr(&mut w).map_err(xdr_err)?;
+        }
+    }
+
+    Ok(w.inner.0.finalize().into())
 }
 
 /// Builds the standard Stellar account signature: a one-element vector

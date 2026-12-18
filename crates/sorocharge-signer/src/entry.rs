@@ -196,6 +196,26 @@ pub enum CredentialKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedEntry(pub(crate) SorobanAuthorizationEntry);
 
+impl serde::Serialize for UnsignedEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let b64 = self
+            .0
+            .to_xdr_base64(Limits::none())
+            .map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&b64)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UnsignedEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use stellar_xdr::ReadXdr as _;
+        let b64 = String::deserialize(deserializer)?;
+        let entry = SorobanAuthorizationEntry::from_xdr_base64(&b64, Limits::none())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self(entry))
+    }
+}
+
 impl UnsignedEntry {
     /// The wrapped `SorobanAuthorizationEntry`, for callers that need to
     /// inspect or serialize it directly (e.g. golden-vector tests).
@@ -276,6 +296,17 @@ fn build_delegated_credentials(
         if pair[0].0 == pair[1].0 {
             return Err(SorochargeError::DuplicateDelegateSigner);
         }
+    }
+
+    let payer_xdr =
+        params
+            .payer
+            .to_xdr(Limits::none())
+            .map_err(|e| SorochargeError::XdrEncodingFailed {
+                reason: format!("failed to encode payer address: {e}"),
+            })?;
+    if keyed.iter().any(|(bytes, _)| bytes == &payer_xdr) {
+        return Err(SorochargeError::PayerAsDelegate);
     }
 
     let delegate_nodes: Vec<SorobanDelegateSignature> = keyed
@@ -792,6 +823,45 @@ mod golden_vector_tests {
     /// With only two signers a duplicate is trivially adjacent either way,
     /// which is why this case needs three.
     #[test]
+    fn delegated_credential_rejects_payer_as_delegate() {
+        let payer: ScAddress = "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
+            .parse()
+            .unwrap();
+        let other: ScAddress = "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+            .parse()
+            .unwrap();
+        let params = ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1,
+            payer: payer.clone(),
+            recipient: other.clone(),
+            valid_until_ledger: 1,
+        };
+
+        // payer is the only signer
+        let result = build_charge_entry_with_nonce(
+            &params,
+            CredentialKind::Delegated {
+                signers: vec![payer.clone()],
+            },
+            1,
+        );
+        assert_eq!(result, Err(SorochargeError::PayerAsDelegate));
+
+        // payer is one of multiple signers
+        let result = build_charge_entry_with_nonce(
+            &params,
+            CredentialKind::Delegated {
+                signers: vec![other, payer],
+            },
+            1,
+        );
+        assert_eq!(result, Err(SorochargeError::PayerAsDelegate));
+    }
+
+    #[test]
     fn delegated_credential_rejects_duplicate_signers_after_sorting() {
         let first: ScAddress = "GDDIEJRXY7JRB3CXMJ56AC5CLHJFG5E7JKXWIRDQZ756KORV64ZEEQ3N"
             .parse()
@@ -1071,9 +1141,11 @@ mod golden_vector_tests {
     #[test]
     fn expiration_ledger_is_reported_for_delegated_credentials() {
         let fixture = load_fixture("legacy_transfer");
-        let payer = fixture.payer.parse::<ScAddress>().unwrap();
+        // The delegate signer must be a different address from the payer;
+        // using the payer as its own delegate is rejected by #468.
+        let delegate: ScAddress = fixture.recipient.parse::<ScAddress>().unwrap();
         assert_expiration_ledger_is_reported(CredentialKind::Delegated {
-            signers: vec![payer],
+            signers: vec![delegate],
         });
     }
 }

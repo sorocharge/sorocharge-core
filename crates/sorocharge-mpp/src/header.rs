@@ -71,7 +71,13 @@ pub(crate) fn parse_payment_auth_params(
             .ok_or_else(|| MppError::InvalidChallenge {
                 reason: format!("malformed auth-param: {part}"),
             })?;
-        params.insert(key.trim().to_string(), unquote(value));
+        let key_lower = key.trim().to_lowercase();
+        if params.contains_key(&key_lower) {
+            return Err(MppError::InvalidChallenge {
+                reason: format!("duplicate auth-param: {key_lower}"),
+            });
+        }
+        params.insert(key_lower, unquote(value));
     }
     Ok(params)
 }
@@ -124,6 +130,7 @@ mod tests {
     #[test]
     fn parses_the_spec_example_challenge() {
         let params = parse_payment_auth_params(EXAMPLE_CHALLENGE).unwrap();
+        // Keys are normalised to lowercase.
         assert_eq!(params.get("id").unwrap(), "x7Tg2pLqR9mKvNwY3hBcZa");
         assert_eq!(params.get("realm").unwrap(), "api.example.com");
         assert_eq!(params.get("method").unwrap(), "example");
@@ -156,6 +163,38 @@ mod tests {
         assert_eq!(params.get("intent").unwrap(), "charge");
         assert_eq!(params.get("request").unwrap(), "eyJhbW91bnQiOiIxMDAwIn0");
         assert_eq!(params.get("expires").unwrap(), "2025-01-15T12:05:00Z");
+    }
+
+    #[test]
+    fn rejects_duplicate_auth_param_same_case() {
+        let header = "Payment amount=\"100\", amount=\"200\"";
+        let err = parse_payment_auth_params(header).unwrap_err();
+        assert!(
+            matches!(err, MppError::InvalidChallenge { ref reason } if reason.contains("duplicate auth-param: amount")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_auth_param_mixed_case() {
+        // "Amount" and "amount" are the same param once keys are lowercased.
+        let header = "Payment Amount=\"100\", amount=\"200\"";
+        let err = parse_payment_auth_params(header).unwrap_err();
+        assert!(
+            matches!(err, MppError::InvalidChallenge { ref reason } if reason.contains("duplicate auth-param: amount")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn normalises_mixed_case_key_to_lowercase() {
+        let header = "Payment Realm=\"example.com\"";
+        let params = parse_payment_auth_params(header).unwrap();
+        assert!(
+            !params.contains_key("Realm"),
+            "original-case key must not be present"
+        );
+        assert_eq!(params.get("realm").unwrap(), "example.com");
     }
 
     #[test]

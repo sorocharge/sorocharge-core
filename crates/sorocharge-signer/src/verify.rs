@@ -361,7 +361,9 @@ pub fn verify_entry(
 ///     }
 /// }
 ///
-/// let delegate = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// // The delegate must be a different key from the payer (seed 0x11): using
+/// // the payer as its own delegate is rejected by build_charge_entry (#468).
+/// let delegate = LocalSigner(SigningKey::from_bytes(&[0x22; 32]));
 /// let params = ChargeParams {
 ///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
 ///     amount: 1_000,
