@@ -220,15 +220,28 @@ pub enum MppError {
     /// store indicates that the submitted transaction hash was previously consumed.
     /// Audited for issue #306; no mismatch found.
     HashAlreadyConsumed,
+    /// The settlement-time simulation-derived fee exceeded the configured
+    /// safety ceiling.
+    ///
+    /// Returned by `settle_pull_mode` in `server.rs` when the sponsored
+    /// settlement simulation's `min_resource_fee` plus
+    /// `MppServerConfig::inclusion_buffer_stroops` exceeds
+    /// `MppServerConfig::max_transaction_fee_stroops`. This is a distinct
+    /// variant (rather than a fold-in to `VerificationFailed`) so callers can
+    /// act on it specifically — e.g. to surface a fee-ceiling-exceeded error
+    /// to operators without conflating it with credential-validation failures.
+    FeeExceedsCeiling {
+        fee_stroops: i64,
+        ceiling_stroops: i64,
+    },
     /// A verification check failed: structural or signature validation of the
     /// credential, transfer parameters (recipient, amount, asset), time bounds,
-    /// simulation effects, or server fee ceiling constraints.
+    /// or simulation effects.
     ///
     /// Call sites span `client.rs` and `server.rs`. All sites check conformance
-    /// with the MPP specification or simulation outcomes, except for one
-    /// deliberate fold-in: in sponsored pull mode, `server.rs` returns this
-    /// variant if the simulated fee exceeds the server's configured
-    /// `max_transaction_fee_stroops` ceiling, as no separate error variant exists.
+    /// with the MPP specification or simulation outcomes. Fee ceiling exceeded
+    /// in sponsored pull mode is reported as
+    /// [`FeeExceedsCeiling`](Self::FeeExceedsCeiling), not this variant.
     /// Audited for issue #307.
     VerificationFailed { reason: String },
     /// Verification succeeded but on-chain settlement failed.
@@ -283,6 +296,13 @@ impl fmt::Display for MppError {
             ),
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
+            Self::FeeExceedsCeiling {
+                fee_stroops,
+                ceiling_stroops,
+            } => write!(
+                f,
+                "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
+            ),
             Self::VerificationFailed { reason } => write!(f, "verification failed: {reason}"),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
         }
