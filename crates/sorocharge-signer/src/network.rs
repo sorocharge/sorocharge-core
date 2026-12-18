@@ -59,7 +59,7 @@ pub fn caip2_for_passphrase(network_passphrase: &str) -> Result<&'static str, So
 /// retry/backoff semantics themselves live here and cannot drift between the
 /// two adapters.
 ///
-/// - Retries up to [`MAX_RETRY_ATTEMPTS`] times.
+/// - Retries up to `MAX_RETRY_ATTEMPTS` times.
 /// - Only connection-level failures (the `Err` arm of `send()`) are retried.
 ///   Protocol-level responses (`200`, `402`, `5xx`, …) are returned to the
 ///   caller immediately — they are deliberate server responses, not transient

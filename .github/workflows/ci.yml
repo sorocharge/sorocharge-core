@@ -43,6 +43,9 @@ jobs:
       - name: test
         run: cargo test --workspace
 
+      - name: Check rustdoc
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps
+
   coverage:
     # Measuring coverage needs the test suite to run under llvm-cov
     # instrumentation, so this is its own job rather than part of build-test.
