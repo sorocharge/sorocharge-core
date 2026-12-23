@@ -65,6 +65,31 @@ jobs:
       - name: Build sorocharge-signer for wasm32-unknown-unknown
         run: cargo build -p sorocharge-signer --target wasm32-unknown-unknown
 
+  publish-dry-run:
+    # Packages all four crates and verifies each one builds from its
+    # packaged form, in dependency order (sorocharge-signer, sorocharge-tx,
+    # then the two adapters), exactly as `cargo publish` would — without uploading.
+    # `--workspace` (cargo 1.90+) verifies the adapters against the packaged,
+    # not-yet-published sorocharge-signer through a local registry overlay,
+    # so this works before anything is on crates.io. It catches the
+    # publish-only failures a plain build cannot: a path dependency without
+    # a version, missing package metadata, a file left out of the package,
+    # or a package over crates.io's size limit. The real publish is the
+    # tag-triggered release.yml, which runs this same dry run first.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: cargo publish --dry-run (signer, tx, then x402 and mpp)
+        run: cargo publish --workspace --dry-run --locked
+
   coverage:
     # Measuring coverage needs the test suite to run under llvm-cov
     # instrumentation, so this is its own job rather than part of build-test.

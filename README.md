@@ -90,14 +90,27 @@ application that explicitly asks `sorocharge-signer` for `AddressV2` or
 
 ## Install
 
-Not yet published to crates.io — depend on the tagged commit directly:
+The crates are **not on crates.io yet**: no version of `sorocharge-signer`,
+`sorocharge-x402` or `sorocharge-mpp` has been published (see
+[#7](https://github.com/sorocharge/sorocharge-core/issues/7), which was
+closed without a publish). Releases now publish from a version tag through
+[`.github/workflows/release.yml`](.github/workflows/release.yml); until the
+first one lands, depend on this repository directly.
+
+The API this README documents (spending policies, `parse_address`, and the
+rest of 0.2.0) is on `main` and not in any tag yet, so depend on `main`. Your
+`Cargo.lock` records the exact commit:
 
 ```toml
 [dependencies]
-sorocharge-signer = { git = "https://github.com/sorocharge/sorocharge-core", tag = "v0.1.0" }
-sorocharge-x402   = { git = "https://github.com/sorocharge/sorocharge-core", tag = "v0.1.0" }   # if you're doing x402
-sorocharge-mpp    = { git = "https://github.com/sorocharge/sorocharge-core", tag = "v0.1.0" }   # if you're doing MPP
+sorocharge-signer = { git = "https://github.com/sorocharge/sorocharge-core", branch = "main" }
+sorocharge-x402   = { git = "https://github.com/sorocharge/sorocharge-core", branch = "main" }   # if you're doing x402
+sorocharge-mpp    = { git = "https://github.com/sorocharge/sorocharge-core", branch = "main" }   # if you're doing MPP
 ```
+
+The latest tagged release is `tag = "v0.1.2"`, which predates that API. Once
+0.2.0 is on crates.io this becomes `cargo add sorocharge-signer` (plus
+`sorocharge-x402` or `sorocharge-mpp`).
 
 ## Quickstart: x402
 

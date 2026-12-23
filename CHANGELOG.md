@@ -72,6 +72,13 @@ bump may break the API.
 - `CODEOWNERS` covering `security/` and `scripts/malware_scan.py`, an
   `.editorconfig`, `.gitattributes`, structured issue forms, and a pull
   request template.
+- A golden vector for a `Delegated` entry mixing account and contract
+  delegates in unsorted order, diffed against the SDK, and a test that every
+  ordering of the delegates builds identical bytes (#392).
+- `LedgerCloseEstimate` in `sorocharge-signer`: the network's average ledger
+  close time, clamped to 2–30 s, with the spec's 5 s as the fallback. Behind
+  the new opt-in `rpc` feature, `estimate_ledger_close` measures it with one
+  `getLedgers` call and `LedgerCloseEstimator` caches it (#395).
 
 ### Changed
 
@@ -106,6 +113,14 @@ bump may break the API.
 - The workspace version is now 0.2.0, and intra-workspace path dependencies
   carry matching version requirements so `cargo package`/`cargo publish`
   accept the manifests.
+- The x402 client and facilitator and the MPP client and server convert
+  expiry allowances into ledgers with the measured ledger close time instead
+  of a fixed 5 seconds, falling back to 5 s with a logged warning when it
+  cannot be measured. The clients still keep half the allowance (#395).
+- The `sign_x402_payment`, `sign_mpp_charge` and `verify_and_settle`
+  examples exit non-zero when a payment does not settle (#394).
+- The README's install section says the crates are not on crates.io yet and
+  depends on `main`, whose API it documents (#393).
 
 ### Fixed
 
@@ -146,6 +161,13 @@ bump may break the API.
 - Every GitHub Action is pinned to a commit SHA.
 - The toolchain is pinned to Rust 1.98.1, with rustfmt and release-profile
   settings checked in.
+- A `publish-dry-run` job runs `cargo publish --workspace --dry-run` for all
+  three crates on every pull request, and a tag-triggered `release.yml`
+  publishes them to crates.io in dependency order, refusing to start
+  without the `CARGO_REGISTRY_TOKEN` secret (#393, re-tracking #7).
+- `quickstart-smoke.yml` runs the three example flows against a local
+  `stellar/quickstart` network, pinned by digest, and fails if any flow does
+  not settle (#394, re-tracking #49).
 
 ## [0.1.2] — 2026-10-07
 

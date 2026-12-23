@@ -16,7 +16,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, CredentialKind,
-    SignedEntry, Signer,
+    LedgerCloseEstimator, SignedEntry, Signer,
 };
 use std::sync::atomic::{AtomicI64, Ordering};
 use stellar_xdr::{
@@ -41,7 +41,6 @@ use crate::types::{
     SettlementOutcome, SettlementStatus, MAX_TRANSACTION_LEN, MAX_TRANSACTION_XDR_BYTES,
 };
 
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Server configuration. The MPP spec (unlike x402's `exact` scheme on
@@ -674,6 +673,10 @@ pub struct MppServer<'a> {
     config: MppServerConfig,
     server_next_sequence: Mutex<Option<i64>>,
     challenge_issued_at: AtomicI64,
+    /// Measures how long the network's ledgers actually take to close, so
+    /// the spec's `ceil((expires - now) / ledger close time)` bound uses the
+    /// live figure rather than a fixed 5 seconds.
+    ledger_close: LedgerCloseEstimator,
 }
 
 type VerifiedCommon = (u64, Address, i128, Address);
@@ -716,6 +719,7 @@ impl<'a> MppServer<'a> {
             config,
             server_next_sequence: Mutex::new(None),
             challenge_issued_at: AtomicI64::new(0),
+            ledger_close: LedgerCloseEstimator::new(),
         }
     }
 
@@ -1345,9 +1349,14 @@ impl<'a> MppServer<'a> {
         .await?
         .sequence;
         // Measured from the caller's `current_time`, the same clock the
-        // expiry check used, not the wall clock (issue #479).
+        // expiry check used, not the wall clock (issue #479), and converted
+        // to ledgers at the network's measured close time (issue #395).
         let seconds_until_expiry = expires_at.saturating_sub(current_time).max(1);
-        let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
+        let ledger_timeout = self
+            .ledger_close
+            .estimate(self.rpc, current_ledger, self.config.rpc_timeout)
+            .await
+            .ledgers_within(seconds_until_expiry);
         let valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
         let expected_charge = ChargeParams {
@@ -1624,20 +1633,26 @@ impl<'a> MppServer<'a> {
         .sequence;
 
         // The spec: the auth entry expiration MUST NOT exceed
-        // currentLedger + ceil((expires-now) / DEFAULT_LEDGER_CLOSE_TIME).
+        // currentLedger + ceil((expires-now) / ledger close time), with the
+        // close time measured live (5s only when it cannot be measured).
         // `challenge_expires` already rejected a credential without `expires`,
         // so there is always a real expiry to cap against. This cap is
         // what verify_entry's ExpirationExceedsAllowance check enforces
         // against expected.valid_until_ledger, so it has to be the real
         // value, not a placeholder.
         // Measured from the caller's `current_time`, the same clock the
-        // expiry check used, not the wall clock (issue #479).
+        // expiry check used, not the wall clock (issue #479), and converted
+        // to ledgers at the network's measured close time (issue #395).
         let seconds_until_expiry = expires_at.saturating_sub(current_time).max(1);
-        let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
+        let ledger_timeout = self
+            .ledger_close
+            .estimate(self.rpc, current_ledger, self.config.rpc_timeout)
+            .await
+            .ledgers_within(seconds_until_expiry);
         let valid_until_ledger =
-            // ledger_timeout is the result of dividing seconds_until_expiry by 5
-            // (estimated ledger seconds). The result should fit in u32 for
-            // any reasonable expiry (even 2^31 seconds / 5 ≈ 4e8), but we
+            // ledger_timeout is seconds_until_expiry in ledgers at the measured
+            // close time (at least 2s each). The result should fit in u32 for
+            // any reasonable expiry (even 2^31 seconds / 2 ≈ 1e9), but we
             // defensively cap at u32::MAX rather than error out, since the
             // downstream verify_entry check against valid_until_ledger will
             // catch any genuine overflow.
@@ -2227,6 +2242,61 @@ mod tests {
         event
             .to_xdr_base64(Limits::none())
             .expect("encode transfer event")
+    }
+
+    /// The server bounds the entry's expiry by `ceil(remaining seconds /
+    /// close time)` with the close time it measures. The credential has 300
+    /// seconds left: on 10 s ledgers that is 30 ledgers, so an entry sized
+    /// for the old fixed 5 s (60 ledgers) is refused there, while the 5 s
+    /// fallback still accepts it when `getLedgers` is unavailable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiry_allowance_follows_the_measured_ledger_close_time() {
+        let cases: [(&str, Option<u64>, u32, bool); 4] = [
+            ("slow network, entry sized for 10 s", Some(10_000), 30, true),
+            ("slow network, entry sized for 5 s", Some(10_000), 60, false),
+            ("fast network allows more ledgers", Some(2_500), 120, true),
+            ("getLedgers unavailable: 5 s fallback", None, 60, true),
+        ];
+        for (name, close_millis, offset, accepted) in cases {
+            let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+            if let Some(millis) = close_millis {
+                rpc.set_ledger_close_millis(millis);
+            }
+            let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+            let server_signer = TestSigner::from_seed([0x22; 32]);
+            let payer = TestSigner::from_seed([0x33; 32]);
+            let params = charge_params(&payer.address(), CURRENT_LEDGER + offset);
+            rpc.set_simulation_events(vec![transfer_event_for(&params)]);
+            let entry = signed_entry(&params, &payer);
+            let transaction = build_sponsored_envelope(&params, &entry)
+                .expect("sponsored envelope")
+                .to_xdr_base64(Limits::none())
+                .expect("encode envelope");
+            let expected = charge_request(true);
+            let credential = credential_for(&expected, Payload::Transaction { transaction });
+            let server = MppServer::new(
+                &rpc_client,
+                &server_signer,
+                NETWORK_PASSPHRASE.to_string(),
+                MppServerConfig::default(),
+            );
+
+            let result = server
+                .verify_credential(&credential, &expected, now_unix_seconds(), false)
+                .await;
+            let refused_for_expiry = matches!(
+                &result,
+                Err(MppError::VerificationFailed { reason }) if reason.contains("exceeds the allowed")
+            );
+            if accepted {
+                assert!(result.is_ok(), "{name}: {result:?}");
+            } else {
+                assert!(
+                    refused_for_expiry,
+                    "{name}: want an expiry refusal, got {result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

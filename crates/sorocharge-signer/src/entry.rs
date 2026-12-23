@@ -1060,6 +1060,167 @@ mod golden_vector_tests {
         );
     }
 
+    /// Builds the fixture's entry from its (unsorted) delegate list with the
+    /// fixture's fixed nonce, so only the delegate order can vary.
+    fn build_from_fixture(fixture: &Fixture, signers: Vec<ScAddress>) -> UnsignedEntry {
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse::<ScAddress>().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse::<ScAddress>().unwrap(),
+            recipient: fixture.recipient.parse::<ScAddress>().unwrap(),
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        let nonce: i64 = fixture.nonce.parse().unwrap();
+        build_charge_entry_with_nonce(&params, CredentialKind::Delegated { signers }, nonce)
+            .expect("build_charge_entry_with_nonce should succeed for Delegated credentials")
+    }
+
+    fn fixture_signers(fixture: &Fixture) -> Vec<ScAddress> {
+        fixture
+            .delegate_signers
+            .iter()
+            .map(|s| s.parse::<ScAddress>().unwrap())
+            .collect()
+    }
+
+    /// Smart-wallet setups mix account (`G...`) and contract (`C...`)
+    /// delegate signers. Their XDR encodings start with different
+    /// `ScAddress` discriminants (account = 0, contract = 1), so CAP-71's
+    /// strictly ascending order puts every account before every contract —
+    /// the opposite of a strkey string sort, where `C` precedes `G`. The
+    /// fixture interleaves the two kinds and lists each kind out of order,
+    /// so matching the reference SDK's bytes proves the sort key holds
+    /// across address kinds, not just among accounts.
+    #[test]
+    fn delegated_transfer_with_mixed_account_and_contract_signers_matches_reference_sdk() {
+        let fixture = load_fixture("delegated_transfer_mixed_signers");
+        let signers = fixture_signers(&fixture);
+
+        let is_contract = |a: &ScAddress| matches!(a, ScAddress::Contract(_));
+        let contracts = signers.iter().filter(|a| is_contract(a)).count();
+        let accounts = signers
+            .iter()
+            .filter(|a| matches!(a, ScAddress::Account(_)))
+            .count();
+        assert!(
+            contracts >= 2 && accounts >= 2,
+            "fixture must mix at least two account and two contract delegates, got {accounts} accounts and {contracts} contracts"
+        );
+
+        // The input proves nothing about sorting unless it starts unsorted,
+        // and proves nothing about the sort *key* unless a strkey string
+        // sort would give a different order than the XDR-byte sort.
+        let input_bytes = xdr_encoded_addresses(&signers);
+        let mut ascending_bytes = input_bytes.clone();
+        ascending_bytes.sort();
+        assert_ne!(
+            input_bytes, ascending_bytes,
+            "fixture delegate_signers must be listed in deliberately unsorted order"
+        );
+        let mut by_string = fixture.delegate_signers.clone();
+        by_string.sort();
+        let by_string: Vec<ScAddress> = by_string.iter().map(|s| s.parse().unwrap()).collect();
+        assert_ne!(
+            xdr_encoded_addresses(&by_string),
+            ascending_bytes,
+            "a strkey string sort must disagree with the XDR-byte sort, or the fixture cannot tell them apart"
+        );
+
+        let unsigned = build_from_fixture(&fixture, signers);
+
+        let SorobanCredentials::AddressWithDelegates(built) = &unsigned.as_xdr().credentials else {
+            panic!("built entry should carry AddressWithDelegates credentials");
+        };
+        let kinds: Vec<bool> = built
+            .delegates
+            .iter()
+            .map(|d| is_contract(&d.address))
+            .collect();
+        assert!(
+            kinds.windows(2).all(|pair| !(pair[0] && !pair[1])),
+            "every account delegate must precede every contract delegate, got contract flags {kinds:?}"
+        );
+        let output_bytes: Vec<Vec<u8>> = built
+            .delegates
+            .iter()
+            .map(|d| {
+                d.address
+                    .to_xdr(Limits::none())
+                    .expect("an ScAddress always encodes to XDR")
+            })
+            .collect();
+        assert_eq!(
+            output_bytes, ascending_bytes,
+            "delegate nodes must be the input signers, strictly ascending by XDR-encoded address bytes"
+        );
+
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode");
+        assert_eq!(
+            unsigned
+                .as_xdr()
+                .to_xdr(Limits::none())
+                .expect("constructed entry should encode to XDR"),
+            expected
+                .to_xdr(Limits::none())
+                .expect("decoded fixture should re-encode to XDR"),
+            "sorocharge-signer's mixed account/contract Delegated entry must be byte-identical to @stellar/stellar-sdk 17.4.0's output"
+        );
+    }
+
+    /// The order a caller lists delegates in must not matter: every
+    /// permutation of the mixed fixture's four signers (all 24) has to build
+    /// the same bytes, which are the reference SDK's.
+    #[test]
+    fn delegated_entry_bytes_do_not_depend_on_signer_order() {
+        let fixture = load_fixture("delegated_transfer_mixed_signers");
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode")
+        .to_xdr(Limits::none())
+        .expect("decoded fixture should re-encode to XDR");
+
+        let mut signers = fixture_signers(&fixture);
+        let mut permutations = 0;
+        // Heap's algorithm: visits every ordering exactly once.
+        let n = signers.len();
+        let mut counters = vec![0usize; n];
+        let mut check = |order: &[ScAddress]| {
+            let built = build_from_fixture(&fixture, order.to_vec())
+                .as_xdr()
+                .to_xdr(Limits::none())
+                .expect("constructed entry should encode to XDR");
+            assert_eq!(
+                built, expected,
+                "signer order {order:?} built different bytes"
+            );
+            permutations += 1;
+        };
+        check(&signers);
+        let mut i = 0;
+        while i < n {
+            if counters[i] < i {
+                if i % 2 == 0 {
+                    signers.swap(0, i);
+                } else {
+                    signers.swap(counters[i], i);
+                }
+                check(&signers);
+                counters[i] += 1;
+                i = 0;
+            } else {
+                counters[i] = 0;
+                i += 1;
+            }
+        }
+        assert_eq!(permutations, 24, "four signers have 24 orderings");
+    }
+
     #[test]
     fn rejects_payer_equals_recipient_for_all_credential_kinds() {
         let addr: ScAddress = "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"

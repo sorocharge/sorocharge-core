@@ -29,6 +29,7 @@ tokio = { version = "=1.54.1" }
 serde_jcs = { version = "=0.4.0" }
 axum = { version = "=0.8.9" }
 jiff = { version = "=1.1.1" }
+log = { version = "=0.4.34" }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 
 # CLAUDE.md §4/§8 forbid unwrap()/expect() outside #[cfg(test)]; a panic,

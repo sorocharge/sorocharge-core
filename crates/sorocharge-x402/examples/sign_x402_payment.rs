@@ -78,10 +78,14 @@ async fn main() {
         .await
         .expect("x402 payment flow failed");
 
-    println!(
-        "Resource server responded with status {}",
-        response.status()
-    );
+    let status = response.status();
+    println!("Resource server responded with status {status}");
     let body = response.text().await.expect("failed to read response body");
     println!("{body}");
+    // A non-success status means the payment was not accepted and settled;
+    // exiting non-zero lets a script (or the quickstart smoke test) tell.
+    if !status.is_success() {
+        eprintln!("payment was not accepted: the resource server answered {status}");
+        std::process::exit(1);
+    }
 }

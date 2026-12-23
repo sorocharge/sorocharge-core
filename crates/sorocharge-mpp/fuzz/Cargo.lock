@@ -2080,9 +2080,11 @@ version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "log",
  "reqwest",
  "serde",
  "sha2 0.11.3",
+ "stellar-rpc-client",
  "stellar-strkey",
  "stellar-xdr",
  "tokio",

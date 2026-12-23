@@ -103,6 +103,9 @@ pub(crate) struct MockRpcState {
     method_delay: Mutex<Option<(String, Duration)>>,
     send_transaction_status: Mutex<Option<String>>,
     submitted_transactions: Mutex<Vec<String>>,
+    /// The average close time `getLedgers` reports, in milliseconds. `None`
+    /// leaves `getLedgers` unimplemented, so callers fall back to 5 s.
+    ledger_close_millis: Mutex<Option<u64>>,
 }
 
 impl MockRpc {
@@ -120,6 +123,7 @@ impl MockRpc {
             method_delay: Mutex::new(None),
             send_transaction_status: Mutex::new(None),
             submitted_transactions: Mutex::new(Vec::new()),
+            ledger_close_millis: Mutex::new(None),
         });
         let router = Router::new()
             .route("/", post(handle_rpc))
@@ -167,6 +171,16 @@ impl MockRpc {
             .lock()
             .expect("submitted transactions lock")
             .clone()
+    }
+
+    /// Makes `getLedgers` answer as a network whose ledgers close every
+    /// `millis` milliseconds on average.
+    pub(crate) fn set_ledger_close_millis(&self, millis: u64) {
+        *self
+            .state
+            .ledger_close_millis
+            .lock()
+            .expect("ledger close lock") = Some(millis);
     }
 
     /// Delays the named RPC method, allowing callers' deadlines to be tested.
@@ -320,6 +334,43 @@ async fn handle_rpc(
                 "transactionData": transaction_data,
                 "latestLedger": state.latest_ledger,
                 "events": events,
+            })
+        }
+        "getLedgers"
+            if state
+                .ledger_close_millis
+                .lock()
+                .expect("ledger close lock")
+                .is_some() =>
+        {
+            let millis = state
+                .ledger_close_millis
+                .lock()
+                .expect("ledger close lock")
+                .unwrap_or_default();
+            let start = request
+                .get("params")
+                .and_then(|params| params.get("startLedger"))
+                .and_then(Value::as_u64)
+                .and_then(|start| u32::try_from(start).ok())
+                .expect("getLedgers startLedger");
+            let latest_close: i64 = 1_700_000_000;
+            let span = u64::from(state.latest_ledger.saturating_sub(start));
+            let first_close =
+                latest_close - i64::try_from(span * millis / 1_000).expect("close time fits");
+            json!({
+                "latestLedger": state.latest_ledger,
+                "latestLedgerCloseTime": latest_close.to_string(),
+                "oldestLedger": 1,
+                "oldestLedgerCloseTime": 0,
+                "cursor": start.to_string(),
+                "ledgers": [{
+                    "hash": "00".repeat(32),
+                    "sequence": start,
+                    "ledgerCloseTime": first_close.to_string(),
+                    "headerXdr": "",
+                    "metadataXdr": "",
+                }],
             })
         }
         other => json!({

@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
-    network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
-    Signer,
+    network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams,
+    LedgerCloseEstimator, SignedEntry, Signer,
 };
 use stellar_xdr::{
     AccountId, Hash, Limits, PublicKey, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
@@ -40,10 +40,6 @@ use crate::types::{
     VerifyRequest, VerifyResponse,
 };
 
-/// Fallback average Stellar ledger close time, used to convert
-/// `maxTimeoutSeconds` into a ledger count when a live network estimate
-/// isn't available. Matches the spec's own fallback.
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 /// The default safety ceiling on a settlement's simulation-derived fee, per
 /// the spec's suggested default.
 const DEFAULT_MAX_TRANSACTION_FEE_STROOPS: i64 = 50_000;
@@ -307,6 +303,9 @@ struct NetworkState<'a> {
     /// Never empty: the first lane is the facilitator's own account.
     lanes: Vec<Lane<'a>>,
     next_lane: AtomicUsize,
+    /// Measures this network's ledger close time, which
+    /// `maxTimeoutSeconds` is converted into ledgers with.
+    ledger_close: LedgerCloseEstimator,
 }
 
 impl<'a> NetworkState<'a> {
@@ -473,6 +472,7 @@ impl<'a> Facilitator<'a> {
                 network,
                 lanes: vec![Lane::new(entry.signer)],
                 next_lane: AtomicUsize::new(0),
+                ledger_close: LedgerCloseEstimator::new(),
             });
         }
         if states.is_empty() {
@@ -730,14 +730,19 @@ impl<'a> Facilitator<'a> {
         // currentLedger + ceil(maxTimeoutSeconds / estimatedLedgerSeconds)."
         // This is also what verify_entry's ExpirationExceedsAllowance check
         // enforces against expected.valid_until_ledger, so it has to be the
-        // real cap, not a placeholder.
-        let max_timeout_ledgers = requirements
-            .max_timeout_seconds
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
+        // real cap, not a placeholder. estimatedLedgerSeconds is measured
+        // from the network's recent ledgers (the spec's 5 s only when that
+        // fails), so the cap follows a slow or fast network.
+        let max_timeout_ledgers = network
+            .ledger_close
+            .estimate(network.rpc, current_ledger, self.config.rpc_timeout)
+            .await
+            .ledgers_within(requirements.max_timeout_seconds);
         let valid_until_ledger =
-            // max_timeout_ledgers is the result of dividing max_timeout_seconds by
-            // 5 (estimated ledger seconds). The result fits in u32 because even
-            // very large timeout values (e.g. 2^31-1 seconds / 5 ≈ 4e8) still
+            // max_timeout_ledgers is max_timeout_seconds in ledgers at the
+            // measured close time (at least 2 s each). The result fits in u32
+            // because even very large timeout values (e.g. 2^31-1 seconds / 2
+            // ≈ 1e9) still
             // produce a value that fits, but we defensively cap at u32::MAX
             // rather than error out, since the downstream verify_entry check
             // against valid_until_ledger will still catch any genuine overflow.
@@ -2053,13 +2058,15 @@ mod tests {
             rpc.methods(),
             vec![
                 "getLatestLedger".to_string(),
+                "getLedgers".to_string(),
                 "getLedgerEntries".to_string(),
                 "simulateTransaction".to_string(),
                 "sendTransaction".to_string(),
                 "getTransaction".to_string(),
             ],
-            "settlement must resolve the latest ledger, read the facilitator account, \
-             simulate the rebuilt transaction once, submit, and poll (issue #475)"
+            "settlement must resolve the latest ledger, measure the ledger close time \
+             (#395), read the facilitator account, simulate the rebuilt transaction once \
+             (#475), submit, and poll"
         );
 
         let submitted = rpc.submitted_transactions();
