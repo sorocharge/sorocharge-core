@@ -44,3 +44,12 @@ files. When such a pull request is approved and green, `auto-merge` says so,
 and a maintainer presses **Merge** themselves. Look closely at what it
 changes in CI before approving it, because a pull request can edit the
 workflow that runs its own checks.
+
+## Branch protection
+
+Under **Settings → Branches**, the rule for `main` requires these five
+status checks: `malware-scan`, `build-test`, `golden-vectors`, `deny` and
+`auto-merge`. Required approvals stay at 0, because the gate itself
+enforces the maintainer's approval and a maintainer cannot approve their
+own pull request. GitHub only offers a check in that list after it has
+run once on a recent commit.
