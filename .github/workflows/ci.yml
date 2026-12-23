@@ -180,6 +180,10 @@ jobs:
         working-directory: tests/golden_vectors
         run: npm run format:check
 
+      - name: Check x402 reason codes against the reference packages
+        working-directory: tests/golden_vectors
+        run: node check_reason_codes.mjs
+
       - name: Generate golden vectors
         working-directory: tests/golden_vectors
         run: node generate.mjs

@@ -9,6 +9,17 @@ bump may break the API.
 
 ### Added
 
+- `sorocharge_x402::ReasonCode` and `X402Error::reason_code`. The
+  facilitator's `/verify` `invalidReason` and `/settle` `errorReason` now
+  carry the x402 Stellar `exact` scheme's machine-readable codes (for
+  example `invalid_exact_stellar_payload_wrong_amount`), taken from
+  `@x402/stellar` and `@x402/core` 2.35.0, instead of free-form English. The
+  full error stays available locally in the new, never-serialized
+  `VerifyResponse::detail` and `SettlementResponse::detail`. CI checks every
+  code against the pinned reference packages (#421).
+- `sorocharge_tx::shape`, the reasons `UnexpectedTransactionShape` carries,
+  so callers can tell which check failed without parsing text.
+
 - `VerifiedCharge`, returned by `sorocharge_signer::verify_entry` with the
   verified payer, nonce, signature expiration ledger, and credential kind
   (#386).

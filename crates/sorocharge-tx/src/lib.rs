@@ -87,6 +87,31 @@ fn xdr_err(reason: impl Into<String>) -> Error {
     }
 }
 
+/// The reasons [`Error::UnexpectedTransactionShape`] carries, one per check
+/// in [`parse_payment_transaction`], so a caller can tell which check failed
+/// (for example to report a protocol reason code) without parsing text.
+pub mod shape {
+    /// The envelope is not a v1 (`ENVELOPE_TYPE_TX`) transaction.
+    pub const NOT_V1_ENVELOPE: &str = "expected a v1 (ENVELOPE_TYPE_TX) transaction envelope";
+    /// The transaction does not have exactly one operation.
+    pub const NOT_ONE_OPERATION: &str = "expected exactly one operation";
+    /// The operation is not `invokeHostFunction`.
+    pub const NOT_INVOKE_HOST_FUNCTION: &str = "expected an invokeHostFunction operation";
+    /// The host function is not a contract invocation.
+    pub const NOT_INVOKE_CONTRACT: &str = "expected hostFunctionTypeInvokeContract";
+    /// The invoked function is not `transfer`.
+    pub const NOT_TRANSFER: &str = "expected function \"transfer\"";
+    /// `transfer` is not called with (address, address, i128).
+    pub const BAD_TRANSFER_ARGS: &str = "expected exactly 3 args: address, address, i128";
+    /// The operation does not carry exactly one authorization entry.
+    pub const NOT_ONE_AUTH_ENTRY: &str = "expected exactly one authorization entry";
+    /// The authorization entry authorizes sub-invocations.
+    pub const HAS_SUB_INVOCATIONS: &str = "authorization entry must not contain sub-invocations";
+    /// The authorization entry authorizes a different call than the operation makes.
+    pub const AUTH_INVOCATION_MISMATCH: &str =
+        "authorization entry's invocation does not match the operation's call";
+}
+
 fn unexpected_shape(reason: &str) -> Error {
     Error::UnexpectedTransactionShape {
         reason: reason.to_string(),
@@ -149,44 +174,36 @@ pub fn parse_payment_transaction(
     allowed_credentials: &[AllowedCredentialKind],
 ) -> Result<(TransferArgs, Transaction, SorobanAuthorizationEntry), Error> {
     let TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) = envelope else {
-        return Err(unexpected_shape(
-            "expected a v1 (ENVELOPE_TYPE_TX) transaction envelope",
-        ));
+        return Err(unexpected_shape(shape::NOT_V1_ENVELOPE));
     };
     let [operation] = tx.operations.as_slice() else {
-        return Err(unexpected_shape("expected exactly one operation"));
+        return Err(unexpected_shape(shape::NOT_ONE_OPERATION));
     };
     let OperationBody::InvokeHostFunction(invoke_op) = &operation.body else {
-        return Err(unexpected_shape("expected an invokeHostFunction operation"));
+        return Err(unexpected_shape(shape::NOT_INVOKE_HOST_FUNCTION));
     };
     let HostFunction::InvokeContract(invoke_args) = &invoke_op.host_function else {
-        return Err(unexpected_shape("expected hostFunctionTypeInvokeContract"));
+        return Err(unexpected_shape(shape::NOT_INVOKE_CONTRACT));
     };
     if invoke_args.function_name != transfer_symbol()? {
-        return Err(unexpected_shape("expected function \"transfer\""));
+        return Err(unexpected_shape(shape::NOT_TRANSFER));
     }
     let [ScVal::Address(from), ScVal::Address(to), ScVal::I128(amount_parts)] =
         invoke_args.args.as_slice()
     else {
-        return Err(unexpected_shape(
-            "expected exactly 3 args: address, address, i128",
-        ));
+        return Err(unexpected_shape(shape::BAD_TRANSFER_ARGS));
     };
     let amount = (i128::from(amount_parts.hi) << 64) | i128::from(amount_parts.lo);
 
     let [auth_entry] = invoke_op.auth.as_slice() else {
-        return Err(unexpected_shape("expected exactly one authorization entry"));
+        return Err(unexpected_shape(shape::NOT_ONE_AUTH_ENTRY));
     };
     if !auth_entry.root_invocation.sub_invocations.is_empty() {
-        return Err(unexpected_shape(
-            "authorization entry must not contain sub-invocations",
-        ));
+        return Err(unexpected_shape(shape::HAS_SUB_INVOCATIONS));
     }
     let expected_function = SorobanAuthorizedFunction::ContractFn(invoke_args.clone());
     if auth_entry.root_invocation.function != expected_function {
-        return Err(unexpected_shape(
-            "authorization entry's invocation does not match the operation's call",
-        ));
+        return Err(unexpected_shape(shape::AUTH_INVOCATION_MISMATCH));
     }
     let credential_kind = match &auth_entry.credentials {
         SorobanCredentials::Address(_) => AllowedCredentialKind::Legacy,

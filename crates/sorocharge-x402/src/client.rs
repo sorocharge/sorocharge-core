@@ -1807,6 +1807,7 @@ mod tests {
             transaction: "ab".repeat(32),
             network: "stellar:testnet".to_string(),
             amount: Some("42000000".to_string()),
+            detail: None,
         };
         resource.set_payment_response_header(encoded_settlement(&settlement));
         let client = permissive_client();

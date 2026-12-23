@@ -4,6 +4,7 @@ mod client;
 mod error;
 mod facilitator;
 mod network;
+mod reason;
 mod settlement;
 mod tx;
 mod types;
@@ -16,6 +17,7 @@ pub use client::{
     PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER,
 };
 pub use error::X402Error;
+pub use reason::ReasonCode;
 // The payer-side spending policy is shared with the MPP client, so it lives in
 // sorocharge-signer; re-exported so x402 callers need no direct dependency.
 pub use facilitator::{Facilitator, FacilitatorConfig, NetworkConfig, DEFAULT_RPC_TIMEOUT};

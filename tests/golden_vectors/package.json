@@ -4,8 +4,8 @@
   "description": "Generates golden-vector fixtures from pinned @stellar/stellar-sdk, @stellar/mpp and @x402/stellar, diffed against Rust output in CI",
   "type": "module",
   "scripts": {
-    "lint": "eslint generate.mjs generate_mpp.mjs generate_x402.mjs generate_payload_cases.mjs",
-    "format:check": "prettier --check generate.mjs generate_mpp.mjs generate_x402.mjs generate_payload_cases.mjs eslint.config.js .prettierrc.json package.json",
+    "lint": "eslint generate.mjs generate_mpp.mjs generate_x402.mjs generate_payload_cases.mjs check_reason_codes.mjs",
+    "format:check": "prettier --check generate.mjs generate_mpp.mjs generate_x402.mjs generate_payload_cases.mjs check_reason_codes.mjs eslint.config.js .prettierrc.json package.json",
     "generate": "node generate.mjs && node generate_mpp.mjs && node generate_x402.mjs && node generate_payload_cases.mjs"
   },
   "devDependencies": {
