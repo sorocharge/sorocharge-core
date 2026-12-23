@@ -1,0 +1,56 @@
+name: merge-gate
+
+# The required `auto-merge` check (see docs/merge-gate.md).
+#
+# Every trigger below runs main's copy of this file, never a pull
+# request's: pull_request_target, issue_comment, workflow_run and schedule
+# all take the workflow from the default branch. The job checks out only
+# the gate's script and settings from main and never checks out or runs
+# pull-request code, so a pull request cannot change how it is judged.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+  # A maintainer's "/approve <commit>" comment.
+  issue_comment:
+    types: [created]
+  # The other required checks finishing.
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  # Picks up Approve reviews, which no trusted trigger reports at once.
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number (leave empty for every open pull request)"
+        required: false
+
+permissions: {}
+
+jobs:
+  gate:
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    concurrency:
+      group: merge-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr || github.run_id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/merge-gate.json
+            scripts/merge_gate.py
+          sparse-checkout-cone-mode: false
+
+      - name: Set the auto-merge status, and merge what is approved and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/merge_gate.py

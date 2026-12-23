@@ -1,0 +1,6 @@
+{
+  "maintainers": ["ciscokwiz"],
+  "required_checks": ["malware-scan", "build-test", "golden-vectors", "deny"],
+  "status_context": "auto-merge",
+  "merge_method": "merge"
+}
