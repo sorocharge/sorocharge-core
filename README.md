@@ -255,6 +255,7 @@ untrusted network data meets this library:
 | Crate | Target | Boundary |
 |---|---|---|
 | `sorocharge-signer` | `verify_entry` | `SorobanAuthorizationEntry` decode → `SignedEntry::from_xdr` → `verify_entry` |
+| `sorocharge-signer` | `verify_transfer_effects` | base64 `DiagnosticEvent` XDR → `verify_transfer_effects` |
 | `sorocharge-x402` | `parse_payment_transaction` | `TransactionEnvelope` decode → x402's payment parser |
 | `sorocharge-mpp` | `parse_payment_transaction` | `TransactionEnvelope` decode → MPP's payment parser |
 
@@ -273,7 +274,7 @@ file is honored:
 rustup toolchain install nightly
 cargo install cargo-fuzz
 cd crates/sorocharge-signer/fuzz   # or sorocharge-x402/fuzz / sorocharge-mpp/fuzz
-cargo fuzz run verify_entry        # or parse_payment_transaction
+cargo fuzz run verify_entry        # or verify_transfer_effects / parse_payment_transaction
 ```
 
 A bounded run is wired into CI as a nightly job (not on every PR). See each

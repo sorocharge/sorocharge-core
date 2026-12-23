@@ -34,5 +34,5 @@ pub use network::caip2_for_passphrase;
 #[cfg(feature = "http")]
 pub use network::{retry_get, retry_get_with_config, RetryConfig};
 pub use policy::{PolicyViolation, SpendingPolicy};
-pub use sign::{network_id_hash, sign_entry, SignedEntry, Signer};
+pub use sign::{network_id_hash, sign_entry, Ed25519Signer, SignedEntry, Signer};
 pub use verify::{verify_delegated_threshold, verify_entry, VerifiedCharge};

@@ -35,52 +35,19 @@
 
 use std::env;
 
-use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sorocharge_signer::{
-    build_charge_entry, sign_entry, Address, ChargeParams, CredentialKind, Signer, SorochargeError,
+    build_charge_entry, sign_entry, ChargeParams, CredentialKind, Ed25519Signer, Signer,
 };
 use sorocharge_x402::{
     Facilitator, FacilitatorConfig, PaymentPayload, PaymentRequirements, StellarExtra,
     StellarPayload, VerifyRequest,
 };
 use stellar_xdr::{
-    AccountId, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp, Limits, Memo,
-    MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ScAddress, ScSymbol, ScVal,
-    SequenceNumber, SorobanAuthorizationEntry, Transaction, TransactionEnvelope, TransactionExt,
+    HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp, Limits, Memo,
+    MuxedAccount, Operation, OperationBody, Preconditions, ScSymbol, ScVal, SequenceNumber,
+    SorobanAuthorizationEntry, Transaction, TransactionEnvelope, TransactionExt,
     TransactionV1Envelope, Uint256, VecM, WriteXdr,
 };
-
-struct KeypairSigner {
-    signing_key: SigningKey,
-    address: Address,
-}
-
-impl KeypairSigner {
-    fn from_secret_seed(seed: &str) -> Self {
-        let stellar_strkey::ed25519::PrivateKey(raw_seed) =
-            stellar_strkey::ed25519::PrivateKey::from_string(seed)
-                .expect("secret key must be a valid S... secret seed");
-        let signing_key = SigningKey::from_bytes(&raw_seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key,
-        ))));
-        Self {
-            signing_key,
-            address,
-        }
-    }
-}
-
-impl Signer for KeypairSigner {
-    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-        Ok(self.signing_key.sign(preimage).to_bytes())
-    }
-
-    fn address(&self) -> Address {
-        self.address.clone()
-    }
-}
 
 /// Builds the same all-zeros-source, single-invokeHostFunction transaction
 /// envelope `sorocharge_x402::X402Client` builds internally. Reproduced
@@ -146,8 +113,10 @@ async fn main() {
         .unwrap_or_else(|_| "https://soroban-testnet.stellar.org".to_string());
     let network_passphrase = "Test SDF Network ; September 2015";
 
-    let payer = KeypairSigner::from_secret_seed(&payer_seed);
-    let facilitator_signer = KeypairSigner::from_secret_seed(&facilitator_seed);
+    let payer = Ed25519Signer::from_secret_seed(&payer_seed)
+        .expect("SOROCHARGE_TESTNET_PAYER_SECRET_KEY must be a valid S... secret seed");
+    let facilitator_signer = Ed25519Signer::from_secret_seed(&facilitator_seed)
+        .expect("SOROCHARGE_TESTNET_FACILITATOR_SECRET_KEY must be a valid S... secret seed");
     let rpc = stellar_rpc_client::Client::new(&rpc_url).expect("invalid RPC URL");
 
     let current_ledger = rpc

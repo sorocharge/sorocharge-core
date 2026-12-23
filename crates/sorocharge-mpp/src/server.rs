@@ -687,26 +687,10 @@ impl<'a> MppServer<'a> {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use sorocharge_mpp::{MppServer, MppServerConfig};
-    /// # use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// # use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// # use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    /// #
-    /// # struct KeypairSigner(SigningKey);
-    /// #
-    /// # impl Signer for KeypairSigner {
-    /// #     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    /// #         Ok(self.0.sign(preimage).to_bytes())
-    /// #     }
-    /// #
-    /// #     fn address(&self) -> Address {
-    /// #         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    /// #             self.0.verifying_key().to_bytes(),
-    /// #         ))))
-    /// #     }
-    /// # }
+    /// # use sorocharge_signer::Ed25519Signer;
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let fee_payer = KeypairSigner(SigningKey::from_bytes(&[0x22; 32]));
+    /// let fee_payer = Ed25519Signer::from_seed([0x22; 32]);
     ///
     /// let server = MppServer::new(
     ///     &rpc,
@@ -892,26 +876,10 @@ impl<'a> MppServer<'a> {
     /// use sorocharge_mpp::{
     ///     ChargeRequest, MethodDetails, MppServer, MppServerConfig,
     /// };
-    /// # use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// # use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// # use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    /// #
-    /// # struct KeypairSigner(SigningKey);
-    /// #
-    /// # impl Signer for KeypairSigner {
-    /// #     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    /// #         Ok(self.0.sign(preimage).to_bytes())
-    /// #     }
-    /// #
-    /// #     fn address(&self) -> Address {
-    /// #         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    /// #             self.0.verifying_key().to_bytes(),
-    /// #         ))))
-    /// #     }
-    /// # }
+    /// # use sorocharge_signer::Ed25519Signer;
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let server_signer = KeypairSigner(SigningKey::from_bytes(&[0x22; 32]));
+    /// let server_signer = Ed25519Signer::from_seed([0x22; 32]);
     /// let server = MppServer::new(
     ///     &rpc,
     ///     &server_signer,
@@ -1071,26 +1039,10 @@ impl<'a> MppServer<'a> {
     ///     Challenge, ChargeRequest, Credential, MethodDetails, MppError, MppServer,
     ///     MppServerConfig, Payload,
     /// };
-    /// # use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// # use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// # use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    /// #
-    /// # struct KeypairSigner(SigningKey);
-    /// #
-    /// # impl Signer for KeypairSigner {
-    /// #     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    /// #         Ok(self.0.sign(preimage).to_bytes())
-    /// #     }
-    /// #
-    /// #     fn address(&self) -> Address {
-    /// #         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    /// #             self.0.verifying_key().to_bytes(),
-    /// #         ))))
-    /// #     }
-    /// # }
+    /// # use sorocharge_signer::Ed25519Signer;
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let server_signer = KeypairSigner(SigningKey::from_bytes(&[0x22; 32]));
+    /// let server_signer = Ed25519Signer::from_seed([0x22; 32]);
     /// let server = MppServer::new(
     ///     &rpc,
     ///     &server_signer,
@@ -1405,8 +1357,13 @@ impl<'a> MppServer<'a> {
             recipient: recipient.clone(),
             valid_until_ledger,
         };
+        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
+            MppError::VerificationFailed {
+                reason: e.to_string(),
+            }
+        })?;
         let verified = verify_entry(
-            &SignedEntry::from_xdr(auth_entry.clone()),
+            &signed_entry,
             &expected_charge,
             current_ledger,
             &self.network_passphrase,
@@ -1693,8 +1650,13 @@ impl<'a> MppServer<'a> {
             recipient: recipient.clone(),
             valid_until_ledger,
         };
+        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
+            MppError::VerificationFailed {
+                reason: e.to_string(),
+            }
+        })?;
         let verified = verify_entry(
-            &SignedEntry::from_xdr(auth_entry.clone()),
+            &signed_entry,
             &expected_charge,
             current_ledger,
             &self.network_passphrase,

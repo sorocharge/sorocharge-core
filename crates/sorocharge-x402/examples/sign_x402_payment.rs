@@ -33,45 +33,8 @@
 use std::env;
 use std::time::Duration;
 
-use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-use sorocharge_signer::{Address, Signer, SorochargeError};
+use sorocharge_signer::{Ed25519Signer, Signer};
 use sorocharge_x402::{SpendingPolicy, X402Client};
-use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-
-/// A `Signer` backed by an in-memory ed25519 keypair, built from a Stellar
-/// `S...` secret seed. `sorocharge-signer` never manages keys itself —
-/// callers own signing, which is what this wrapper demonstrates.
-struct KeypairSigner {
-    signing_key: SigningKey,
-    address: Address,
-}
-
-impl KeypairSigner {
-    fn from_secret_seed(seed: &str) -> Self {
-        let stellar_strkey::ed25519::PrivateKey(raw_seed) =
-            stellar_strkey::ed25519::PrivateKey::from_string(seed)
-                .expect("SOROCHARGE_TESTNET_SECRET_KEY must be a valid S... secret seed");
-        let signing_key = SigningKey::from_bytes(&raw_seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key,
-        ))));
-        Self {
-            signing_key,
-            address,
-        }
-    }
-}
-
-impl Signer for KeypairSigner {
-    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-        Ok(self.signing_key.sign(preimage).to_bytes())
-    }
-
-    fn address(&self) -> Address {
-        self.address.clone()
-    }
-}
 
 #[tokio::main]
 async fn main() {
@@ -90,7 +53,8 @@ async fn main() {
         .expect("SOROCHARGE_X402_MAX_AMOUNT must be a base-unit integer");
     let network_passphrase = "Test SDF Network ; September 2015";
 
-    let signer = KeypairSigner::from_secret_seed(&secret_seed);
+    let signer = Ed25519Signer::from_secret_seed(&secret_seed)
+        .expect("SOROCHARGE_TESTNET_SECRET_KEY must be a valid S... secret seed");
     let rpc = stellar_rpc_client::Client::new(&rpc_url).expect("invalid RPC URL");
     let current_ledger = rpc
         .get_latest_ledger()

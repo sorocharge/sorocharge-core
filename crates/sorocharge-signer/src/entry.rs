@@ -475,9 +475,8 @@ pub(crate) fn build_charge_entry_with_nonce(
 #[cfg(test)]
 mod golden_vector_tests {
     use super::*;
-    use crate::sign::{sign_entry, Signer};
+    use crate::sign::{sign_entry, Ed25519Signer};
     use crate::verify::verify_entry;
-    use ed25519_dalek::{Signer as DalekSigner, SigningKey};
     use serde::Deserialize;
     use stellar_xdr::{Limits, ReadXdr, WriteXdr};
 
@@ -1169,19 +1168,8 @@ mod golden_vector_tests {
     /// An ed25519 signer for the fixture payer, using the same 32-byte seed
     /// `generate.mjs` derives that payer from, so build→sign→verify runs
     /// end-to-end on one key.
-    struct FixedSeedPayerSigner {
-        signing_key: SigningKey,
-        address: Address,
-    }
-
-    impl Signer for FixedSeedPayerSigner {
-        fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-            Ok(self.signing_key.sign(preimage).to_bytes())
-        }
-
-        fn address(&self) -> Address {
-            self.address.clone()
-        }
+    fn fixed_seed_payer_signer() -> Ed25519Signer {
+        Ed25519Signer::from_seed([0x11u8; 32])
     }
 
     /// Round-trips a boundary amount through the exact public path a caller
@@ -1213,10 +1201,7 @@ mod golden_vector_tests {
             "the built entry's Int128Parts must reassemble to exactly the amount passed in"
         );
 
-        let signer = FixedSeedPayerSigner {
-            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
-            address: params.payer.clone(),
-        };
+        let signer = fixed_seed_payer_signer();
         let signed = sign_entry(unsigned, &signer, network_passphrase)
             .expect("sign_entry should succeed for the fixture payer's key");
 
@@ -1277,10 +1262,7 @@ mod golden_vector_tests {
             "an unsigned entry must report the valid_until_ledger it was built with"
         );
 
-        let signer = FixedSeedPayerSigner {
-            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
-            address: params.payer.clone(),
-        };
+        let signer = fixed_seed_payer_signer();
         let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015")
             .expect("sign_entry should succeed for a signer that matches the payer node");
         assert_eq!(

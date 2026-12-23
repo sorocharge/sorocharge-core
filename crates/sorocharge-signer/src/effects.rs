@@ -1,6 +1,6 @@
 use stellar_xdr::{
     ContractEventBody, ContractEventType, ContractId, DiagnosticEvent, Limits, ReadXdr, ScAddress,
-    ScVal, VecM,
+    ScVal,
 };
 
 use crate::entry::Address;
@@ -25,20 +25,19 @@ fn i128_from_scval(value: &ScVal) -> Option<i128> {
     }
 }
 
-/// The issuer address named by a SAC event's asset-identifier topic.
-///
-/// A Stellar Asset Contract event carries the asset's SEP-11 identifier as its
-/// third topic (`code:issuer`, or `native` with no issuer). The issuer cannot
-/// be recovered from the contract id alone, so a `mint` event's issuer check
-/// reads it from this topic instead.
-fn asset_issuer_from_topics(topics: &VecM<ScVal>) -> Option<Address> {
-    let ident = match topics.get(2)? {
-        ScVal::String(s) => s.0.to_utf8_string_lossy(),
-        ScVal::Symbol(s) => s.0.to_utf8_string_lossy(),
-        _ => return None,
+/// Extracts the issuer account from a Stellar Asset Contract event's SEP-11
+/// asset-identifier topic (for example `USDC:G...`). Returns `None` for
+/// `native` or any topic that is missing, malformed, or not an account.
+fn sep11_issuer(topics: &[ScVal]) -> Option<Address> {
+    let Some(ScVal::String(asset)) = topics.last() else {
+        return None;
     };
-    let (_, issuer) = ident.split_once(':')?;
-    issuer.parse::<Address>().ok()
+    let identifier = asset.0.to_utf8_string_lossy();
+    let (_, issuer) = identifier.rsplit_once(':')?;
+    match issuer.parse::<Address>().ok()? {
+        address @ ScAddress::Account(_) => Some(address),
+        _ => None,
+    }
 }
 
 /// Checks that a simulation's events describe exactly one balance change:
@@ -184,7 +183,7 @@ pub fn verify_transfer_effects(
                         reason: "mint event lacks a `to` address topic".to_string(),
                     });
                 };
-                if asset_issuer_from_topics(&body.topics).as_ref() != Some(payer) {
+                if sep11_issuer(body.topics.as_slice()).as_ref() != Some(payer) {
                     return Err(SorochargeError::UnexpectedBalanceChange {
                         reason: "mint event where payer is not the asset issuer".to_string(),
                     });
@@ -202,6 +201,11 @@ pub fn verify_transfer_effects(
                         reason: "burn event lacks a `from` address topic".to_string(),
                     });
                 };
+                if sep11_issuer(body.topics.as_slice()).as_ref() != Some(recipient) {
+                    return Err(SorochargeError::UnexpectedBalanceChange {
+                        reason: "burn event where recipient is not the asset issuer".to_string(),
+                    });
+                }
                 BalanceEffect::Burn {
                     from: from.clone(),
                     amount: event_amount(&name, &body.data)?,

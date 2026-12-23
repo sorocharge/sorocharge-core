@@ -13,6 +13,7 @@ categories = ["web-programming", "network-programming", "finance", "authenticati
 sorocharge-signer = { version = "0.2.0", path = "../sorocharge-signer", features = ["http"] }
 stellar-xdr = { workspace = true }
 stellar-rpc-client = { workspace = true }
+stellar-strkey = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
 base64 = { workspace = true }
 sha2 = { workspace = true }
@@ -31,7 +32,6 @@ fuzzing = []
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 ed25519-dalek = { workspace = true }
 axum = { workspace = true }
-stellar-strkey = { workspace = true }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 
 [lints]

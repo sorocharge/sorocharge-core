@@ -17,47 +17,19 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use serde_json::{json, Value};
-use sorocharge_signer::{Address, Signer, SorochargeError};
+use sorocharge_signer::{Address, Ed25519Signer, Signer, SorochargeError};
 use stellar_xdr::{
-    AccountEntry, AccountId, LedgerEntryData, Limits, PublicKey, ScAddress, SequenceNumber,
-    SorobanTransactionData, TransactionEnvelope, Uint256, WriteXdr,
+    AccountEntry, LedgerEntryData, Limits, SequenceNumber, SorobanTransactionData,
+    TransactionEnvelope, WriteXdr,
 };
 
 use crate::header::{build_www_authenticate_header, decode_base64url_json, encode_base64url_jcs};
 use crate::types::{ChargeRequest, Credential};
 
-/// A deterministic ed25519 signer whose reported address is derived from its
-/// own key, so entries it signs verify against the address it claims.
-pub(crate) struct TestSigner {
-    signing_key: SigningKey,
-    address: Address,
-}
-
-impl TestSigner {
-    pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
-        let signing_key = SigningKey::from_bytes(&seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key,
-        ))));
-        Self {
-            signing_key,
-            address,
-        }
-    }
-}
-
-impl Signer for TestSigner {
-    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-        Ok(self.signing_key.sign(preimage).to_bytes())
-    }
-
-    fn address(&self) -> Address {
-        self.address.clone()
-    }
-}
+/// A deterministic signer for tests, using the library's own in-memory
+/// ed25519 implementation instead of a hand-rolled key-to-address twin.
+pub(crate) type TestSigner = Ed25519Signer;
 
 /// A signer that always fails to sign, used for testing error paths.
 pub(crate) struct FailingSigner {

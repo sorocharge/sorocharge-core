@@ -44,52 +44,18 @@ use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use base64::Engine;
-use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sorocharge_mpp::{
     encode_receipt_header, ChargeRequest, Credential, MethodDetails, MppServer, MppServerConfig,
     Payload, SettlementOutcome,
 };
-use sorocharge_signer::{Address, Signer, SorochargeError};
-use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
+use sorocharge_signer::{Ed25519Signer, Signer};
 
 const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const REALM: &str = "localhost:8403";
 
-struct KeypairSigner {
-    signing_key: SigningKey,
-    address: Address,
-}
-
-impl KeypairSigner {
-    fn from_secret_seed(seed: &str) -> Self {
-        let stellar_strkey::ed25519::PrivateKey(raw_seed) =
-            stellar_strkey::ed25519::PrivateKey::from_string(seed)
-                .expect("secret key must be a valid S... secret seed");
-        let signing_key = SigningKey::from_bytes(&raw_seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key,
-        ))));
-        Self {
-            signing_key,
-            address,
-        }
-    }
-}
-
-impl Signer for KeypairSigner {
-    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-        Ok(self.signing_key.sign(preimage).to_bytes())
-    }
-
-    fn address(&self) -> Address {
-        self.address.clone()
-    }
-}
-
 struct AppState {
     rpc: stellar_rpc_client::Client,
-    signer: KeypairSigner,
+    signer: Ed25519Signer,
     charge: ChargeRequest,
     /// Challenge id -> the request it was issued for. Entries are removed
     /// on first use, so a credential can only ever settle once.
@@ -347,7 +313,8 @@ async fn main() {
         .map(|v| v != "false")
         .unwrap_or(true);
 
-    let signer = KeypairSigner::from_secret_seed(&facilitator_seed);
+    let signer = Ed25519Signer::from_secret_seed(&facilitator_seed)
+        .expect("secret key must be a valid S... secret seed");
     let charge = ChargeRequest {
         amount,
         currency: asset,

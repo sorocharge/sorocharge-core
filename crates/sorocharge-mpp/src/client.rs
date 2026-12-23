@@ -300,29 +300,13 @@ impl<'a> MppClient<'a> {
     ///
     /// ```rust
     /// use std::time::Duration;
-    /// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
     /// use sorocharge_mpp::MppClient;
-    /// use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    ///
-    /// struct LocalSigner(SigningKey);
-    ///
-    /// impl Signer for LocalSigner {
-    ///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    ///         Ok(self.0.sign(preimage).to_bytes())
-    ///     }
-    ///
-    ///     fn address(&self) -> Address {
-    ///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    ///             self.0.verifying_key().to_bytes(),
-    ///         ))))
-    ///     }
-    /// }
+    /// use sorocharge_signer::Ed25519Signer;
     ///
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let (resource_url, rpc_url) = mock_services()?;
-    /// let signer = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+    /// let signer = Ed25519Signer::from_seed([0x11; 32]);
     /// let rpc = stellar_rpc_client::Client::new(&rpc_url)?;
     /// let client = MppClient::new(&rpc, Duration::from_secs(30))?;
     ///

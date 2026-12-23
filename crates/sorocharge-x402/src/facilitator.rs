@@ -750,8 +750,15 @@ impl<'a> Facilitator<'a> {
             recipient,
             valid_until_ledger,
         };
+        // try_from_xdr refuses malformed wire entries (unsorted or duplicate
+        // delegates, no signature at all) before verification (issue #382).
+        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
+            X402Error::InvalidPaymentPayload {
+                reason: e.to_string(),
+            }
+        })?;
         verify_entry(
-            &SignedEntry::from_xdr(auth_entry.clone()),
+            &signed_entry,
             &params,
             current_ledger,
             &network.network_passphrase,

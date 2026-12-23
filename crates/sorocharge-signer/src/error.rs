@@ -10,6 +10,12 @@ use core::fmt;
 pub enum SorochargeError {
     /// A strkey (`G...`, `C...`, `M...`) failed to decode into an `ScAddress`.
     InvalidAddress { strkey: String },
+    /// A Stellar `S...` secret seed failed to decode into a 32-byte ed25519
+    /// seed (bad length, bad base32, or a broken checksum).
+    ///
+    /// Deliberately carries no field: echoing the rejected string would put
+    /// secret key material into logs and error reports.
+    InvalidSecretSeed,
     /// The credential's XDR shape does not match any variant this library
     /// signs or verifies (e.g. a future `SorobanCredentialsType` arm).
     UnsupportedCredentialType,
@@ -25,6 +31,14 @@ pub enum SorochargeError {
     /// implementation would then try to satisfy the same address twice,
     /// which CAP-71-01 forbids.
     PayerAsDelegate,
+    /// An entry decoded from the wire lists its delegate signers out of
+    /// ascending XDR-encoded address order, which CAP-71-01 forbids (the
+    /// host rejects the entry).
+    UnsortedDelegateSigners,
+    /// An entry decoded from the wire carries no signature on any signable
+    /// node: every address node (and every delegate) still holds the unsigned
+    /// placeholder (`ScVal::Void` or an empty `ScVal::Vec`).
+    UnsignedEntry,
     /// The entry's `valid_until_ledger` has already passed `current_ledger`.
     ExpiredEntry {
         valid_until_ledger: u32,
@@ -199,6 +213,7 @@ impl fmt::Display for SorochargeError {
             Self::InvalidAddress { strkey } => {
                 write!(f, "invalid strkey address: {strkey}")
             }
+            Self::InvalidSecretSeed => write!(f, "invalid S... secret seed"),
             Self::UnsupportedCredentialType => {
                 write!(f, "unsupported Soroban credential type")
             }
@@ -211,6 +226,10 @@ impl fmt::Display for SorochargeError {
             Self::PayerAsDelegate => {
                 write!(f, "delegated credential lists the payer as its own delegate signer")
             }
+            Self::UnsortedDelegateSigners => {
+                write!(f, "delegated credential lists delegate signers out of order")
+            }
+            Self::UnsignedEntry => write!(f, "entry carries no signature on any node"),
             Self::ExpiredEntry {
                 valid_until_ledger,
                 current_ledger,

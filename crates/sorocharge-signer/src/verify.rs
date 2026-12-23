@@ -224,28 +224,12 @@ fn is_valid_ed25519_signature(address: &Address, payload: &[u8; 32], scval: &ScV
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 /// use sorocharge_signer::{
-///     build_charge_entry, parse_address, sign_entry, verify_entry, Address, ChargeParams,
-///     CredentialKind, SorochargeError, Signer,
+///     build_charge_entry, parse_address, sign_entry, verify_entry, ChargeParams, CredentialKind,
+///     Ed25519Signer, Signer,
 /// };
-/// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 ///
-/// struct LocalSigner(SigningKey);
-///
-/// impl Signer for LocalSigner {
-///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-///         Ok(self.0.sign(preimage).to_bytes())
-///     }
-///
-///     fn address(&self) -> Address {
-///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-///             self.0.verifying_key().to_bytes(),
-///         ))))
-///     }
-/// }
-///
-/// let signer = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// let signer = Ed25519Signer::from_seed([0x11; 32]);
 /// let params = ChargeParams {
 ///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
 ///     amount: 1_500_000,
@@ -392,29 +376,14 @@ pub fn verify_entry(
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 /// use sorocharge_signer::{
-///     build_charge_entry, parse_address, sign_entry, verify_delegated_threshold,
-///     Address, ChargeParams, CredentialKind, SorochargeError, Signer,
+///     build_charge_entry, parse_address, sign_entry, verify_delegated_threshold, ChargeParams,
+///     CredentialKind, Ed25519Signer, Signer,
 /// };
-/// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-///
-/// struct LocalSigner(SigningKey);
-///
-/// impl Signer for LocalSigner {
-///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-///         Ok(self.0.sign(preimage).to_bytes())
-///     }
-///     fn address(&self) -> Address {
-///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-///             self.0.verifying_key().to_bytes(),
-///         ))))
-///     }
-/// }
 ///
 /// // The delegate must be a different key from the payer (seed 0x11): using
 /// // the payer as its own delegate is rejected by build_charge_entry (#468).
-/// let delegate = LocalSigner(SigningKey::from_bytes(&[0x22; 32]));
+/// let delegate = Ed25519Signer::from_seed([0x22; 32]);
 /// let params = ChargeParams {
 ///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
 ///     amount: 1_000,
@@ -469,16 +438,15 @@ pub fn verify_delegated_threshold(
         network_passphrase,
     )?;
 
-    // Count each delegate's weight at most once, accumulating using
-    // saturating arithmetic (`saturating_add`) to prevent weight sums from
-    // overflowing `u32::MAX`.
-    // `SignedEntry::from_xdr`
-    // performs no validation, so a maliciously crafted entry could list the
-    // same delegate address more than once in `signable_nodes` (the
-    // duplicate-signer check in `build_delegated_credentials` only applies
-    // to entries this library itself built) — without deduplicating here,
-    // one genuine signature could be counted twice and inflate the total
-    // past `threshold`.
+    // Count each delegate's weight at most once. `SignedEntry::from_xdr`
+    // performs no validation (only `try_from_xdr` rejects duplicate
+    // delegates), so a maliciously crafted entry constructed through the
+    // unchecked path could list the same delegate address more than once in
+    // `signable_nodes` (the duplicate-signer check in
+    // `build_delegated_credentials` only applies to entries this library
+    // itself built) — without deduplicating here, one genuine signature could
+    // be counted twice and inflate the total past `threshold`. The sum
+    // saturates (`saturating_add`) so it cannot overflow `u32::MAX`.
     let mut counted: std::collections::HashSet<Address> = std::collections::HashSet::new();
     let mut valid_weight: u32 = 0;
     for (address, signature) in &signable_nodes {
@@ -1202,30 +1170,11 @@ mod tests {
         use super::*;
         use crate::entry::{build_charge_entry_with_nonce, CredentialKind, UnsignedEntry};
         use crate::sign::sign_entry;
-        use crate::Signer as SorochargeSigner;
-        use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-
-        struct LocalSigner {
-            seed: [u8; 32],
-            address: Address,
-        }
-
-        impl SorochargeSigner for LocalSigner {
-            fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-                Ok(SigningKey::from_bytes(&self.seed).sign(preimage).to_bytes())
-            }
-
-            fn address(&self) -> Address {
-                self.address.clone()
-            }
-        }
+        use crate::{Ed25519Signer, Signer};
 
         fn delegate(seed: u8) -> ([u8; 32], Address) {
             let seed_bytes = [seed; 32];
-            let verifying_key = SigningKey::from_bytes(&seed_bytes).verifying_key();
-            let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-                verifying_key.to_bytes(),
-            ))));
+            let address = Ed25519Signer::from_seed(seed_bytes).address();
             (seed_bytes, address)
         }
 
@@ -1271,8 +1220,8 @@ mod tests {
 
             let mut xdr_entry = unsigned.as_xdr().clone();
             for &i in signing_indices {
-                let (seed, address) = all_delegates[i].clone();
-                let local_signer = LocalSigner { seed, address };
+                let (seed, _address) = all_delegates[i].clone();
+                let local_signer = Ed25519Signer::from_seed(seed);
                 let signed =
                     sign_entry(UnsignedEntry(xdr_entry), &local_signer, network_passphrase)
                         .expect("sign_entry should succeed for a matching delegate address");
@@ -1473,6 +1422,206 @@ mod tests {
             let result =
                 verify_delegated_threshold(&signed, &params, 500, NETWORK, &weights, u32::MAX);
             assert_eq!(result, Ok(()));
+        }
+    }
+}
+
+/// Property tests for the build → sign → verify round trip across every
+/// credential kind. Each generated case is signed with a real key and then
+/// checked twice: unmodified, it must verify; with a single expected field
+/// mutated (asset, amount, recipient, or expiry), it must fail with that
+/// field's own error variant. This catches one of the three credential-kind
+/// matches drifting from the other two.
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use crate::entry::{build_charge_entry_with_nonce, CredentialKind};
+    use crate::sign::sign_entry;
+    use crate::{Ed25519Signer, Signer};
+    use proptest::prelude::*;
+    use stellar_xdr::{ContractId, Hash};
+
+    const NETWORK: &str = "Test SDF Network ; September 2015";
+
+    #[derive(Debug, Clone)]
+    struct Case {
+        params: ChargeParams,
+        credential: CredentialKind,
+        nonce: i64,
+        signer_seed: [u8; 32],
+    }
+
+    fn any_seed() -> impl Strategy<Value = [u8; 32]> {
+        proptest::array::uniform32(any::<u8>())
+    }
+
+    fn account_address(seed: [u8; 32]) -> Address {
+        Ed25519Signer::from_seed(seed).address()
+    }
+
+    fn contract_address(seed: [u8; 32]) -> Address {
+        ScAddress::Contract(ContractId(Hash(seed)))
+    }
+
+    fn any_nonce() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            Just(i64::MIN),
+            Just(-1),
+            Just(0),
+            Just(1),
+            Just(i64::MAX),
+            any::<i64>(),
+        ]
+    }
+
+    fn any_ledger() -> impl Strategy<Value = u32> {
+        prop_oneof![Just(1u32), Just(u32::MAX), 1u32..=u32::MAX]
+    }
+
+    fn any_positive_amount() -> impl Strategy<Value = i128> {
+        prop_oneof![
+            Just(1i128),
+            Just(i128::MAX),
+            Just(i128::from(u64::MAX)),
+            any::<u128>().prop_map(|raw| {
+                let value = (raw % (i128::MAX as u128)) as i128;
+                if value == 0 {
+                    1
+                } else {
+                    value
+                }
+            }),
+        ]
+    }
+
+    fn any_case() -> impl Strategy<Value = Case> {
+        (
+            any_seed(),
+            any_seed(),
+            any_seed(),
+            any_seed(),
+            any_nonce(),
+            any_ledger(),
+            any_positive_amount(),
+            0u8..3u8,
+        )
+            .prop_map(
+                |(
+                    payer_seed,
+                    asset_seed,
+                    recipient_seed,
+                    delegate_seed,
+                    nonce,
+                    valid_until_ledger,
+                    amount,
+                    kind,
+                )| {
+                    let payer = account_address(payer_seed);
+                    let delegate = account_address(delegate_seed);
+                    let (credential, signer_seed) = match kind {
+                        0 => (CredentialKind::Legacy, payer_seed),
+                        1 => (CredentialKind::AddressV2, payer_seed),
+                        _ => (
+                            CredentialKind::Delegated {
+                                signers: vec![delegate],
+                            },
+                            delegate_seed,
+                        ),
+                    };
+                    Case {
+                        params: ChargeParams {
+                            asset_contract: contract_address(asset_seed),
+                            amount,
+                            payer,
+                            recipient: account_address(recipient_seed),
+                            valid_until_ledger,
+                        },
+                        credential,
+                        nonce,
+                        signer_seed,
+                    }
+                },
+            )
+    }
+
+    fn build_and_sign(case: &Case) -> SignedEntry {
+        let unsigned =
+            build_charge_entry_with_nonce(&case.params, case.credential.clone(), case.nonce)
+                .expect("generated parameters should build an entry");
+        let signer = Ed25519Signer::from_seed(case.signer_seed);
+        sign_entry(unsigned, &signer, NETWORK).expect("generated signer should match a node")
+    }
+
+    fn flip_contract(address: &Address) -> Address {
+        let ScAddress::Contract(ContractId(Hash(mut bytes))) = address.clone() else {
+            panic!("asset contract should be a contract address");
+        };
+        bytes[0] ^= 0xff;
+        ScAddress::Contract(ContractId(Hash(bytes)))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn built_and_signed_entries_verify_for_every_credential_kind(case in any_case()) {
+            let signed = build_and_sign(&case);
+            let current_ledger = case.params.valid_until_ledger - 1;
+            prop_assert!(verify_entry(&signed, &case.params, current_ledger, NETWORK).is_ok());
+        }
+
+        #[test]
+        fn single_field_mutations_fail_with_matching_error(case in any_case()) {
+            let signed = build_and_sign(&case);
+            let current_ledger = case.params.valid_until_ledger - 1;
+
+            let mut wrong_asset = case.params.clone();
+            wrong_asset.asset_contract = flip_contract(&wrong_asset.asset_contract);
+            prop_assert_eq!(
+                verify_entry(&signed, &wrong_asset, current_ledger, NETWORK),
+                Err(SorochargeError::AssetMismatch)
+            );
+
+            let mut wrong_amount = case.params.clone();
+            wrong_amount.amount = if wrong_amount.amount == i128::MAX {
+                wrong_amount.amount - 1
+            } else {
+                wrong_amount.amount + 1
+            };
+            prop_assert_eq!(
+                verify_entry(&signed, &wrong_amount, current_ledger, NETWORK),
+                Err(SorochargeError::AmountMismatch)
+            );
+
+            let mut wrong_recipient = case.params.clone();
+            wrong_recipient.recipient = contract_address([0x5Au8; 32]);
+            prop_assert_eq!(
+                verify_entry(&signed, &wrong_recipient, current_ledger, NETWORK),
+                Err(SorochargeError::RecipientMismatch)
+            );
+
+            let mut tighter_expiry = case.params.clone();
+            tighter_expiry.valid_until_ledger = case.params.valid_until_ledger - 1;
+            prop_assert_eq!(
+                verify_entry(&signed, &tighter_expiry, current_ledger, NETWORK),
+                Err(SorochargeError::ExpirationExceedsAllowance {
+                    signature_expiration_ledger: case.params.valid_until_ledger,
+                    allowed_until_ledger: case.params.valid_until_ledger - 1,
+                })
+            );
+
+            prop_assert_eq!(
+                verify_entry(
+                    &signed,
+                    &case.params,
+                    case.params.valid_until_ledger,
+                    NETWORK,
+                ),
+                Err(SorochargeError::ExpiredEntry {
+                    valid_until_ledger: case.params.valid_until_ledger,
+                    current_ledger: case.params.valid_until_ledger,
+                })
+            );
         }
     }
 }

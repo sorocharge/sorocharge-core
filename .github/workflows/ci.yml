@@ -245,6 +245,8 @@ jobs:
         include:
           - crate: sorocharge-signer
             target: verify_entry
+          - crate: sorocharge-signer
+            target: verify_transfer_effects
           - crate: sorocharge-x402
             target: parse_payment_transaction
           - crate: sorocharge-x402

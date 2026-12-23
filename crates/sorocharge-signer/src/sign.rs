@@ -1,8 +1,9 @@
+use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
     AccountId, Hash, Limits, PublicKey, ScAddress, ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal,
     ScVec, SorobanAddressCredentialsWithDelegates, SorobanAuthorizationEntry, SorobanCredentials,
-    Uint256, VecM, WriteXdr,
+    SorobanDelegateSignature, Uint256, VecM, WriteXdr,
 };
 
 use stellar_xdr::SorobanAuthorizedInvocation;
@@ -36,30 +37,15 @@ use crate::error::SorochargeError;
 ///
 /// # Examples
 ///
-/// A signer can wrap an in-memory Ed25519 key. This deterministic key is for
-/// the example only; applications should supply their own key source.
+/// [`Ed25519Signer`] is this crate's in-memory implementation. This
+/// deterministic key is for the example only; applications should supply
+/// their own key source.
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-/// use sorocharge_signer::{Address, SorochargeError, Signer};
-/// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
+/// use sorocharge_signer::{Ed25519Signer, Signer};
 ///
-/// struct LocalSigner(SigningKey);
-///
-/// impl Signer for LocalSigner {
-///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-///         Ok(self.0.sign(preimage).to_bytes())
-///     }
-///
-///     fn address(&self) -> Address {
-///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-///             self.0.verifying_key().to_bytes(),
-///         ))))
-///     }
-/// }
-///
-/// let signer = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// let signer = Ed25519Signer::from_seed([0x11; 32]);
 /// let signature = signer.sign_preimage(&[0x42; 32])?;
 /// assert_eq!(signature.len(), 64);
 /// # Ok(())
@@ -76,6 +62,98 @@ pub trait Signer: Send + Sync {
     fn address(&self) -> Address;
 }
 
+/// An in-memory ed25519 [`Signer`] backed by an `ed25519-dalek` key.
+///
+/// This is the convenience implementation for callers that already hold a
+/// Stellar key in memory — a `SigningKey` or an `S...` secret seed. It derives
+/// the matching `G...` account address once at construction and signs
+/// through `ed25519-dalek`'s constant-time implementation, so callers do not
+/// each have to hand-roll the same key-to-address derivation.
+///
+/// This crate still does not manage or store keys: the key stays in memory in
+/// the caller's process for as long as the `Ed25519Signer` lives.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use sorocharge_signer::{Ed25519Signer, Signer};
+///
+/// // From a raw 32-byte ed25519 seed.
+/// let signer = Ed25519Signer::from_seed([0x11; 32]);
+/// assert!(signer.address().to_string().starts_with('G'));
+///
+/// // Or from a Stellar `S...` secret seed. This one is the seed above.
+/// let from_seed = Ed25519Signer::from_secret_seed(
+///     "SAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDBNT",
+/// )?;
+/// assert_eq!(from_seed.address(), signer.address());
+/// # Ok(())
+/// # }
+/// ```
+pub struct Ed25519Signer {
+    signing_key: SigningKey,
+    address: Address,
+}
+
+impl Ed25519Signer {
+    /// Wraps an already-constructed `SigningKey`, deriving its `G...`
+    /// account address.
+    #[must_use]
+    pub fn from_signing_key(signing_key: SigningKey) -> Self {
+        let public_key = signing_key.verifying_key().to_bytes();
+        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+            public_key,
+        ))));
+        Self {
+            signing_key,
+            address,
+        }
+    }
+
+    /// Builds a signer from a raw 32-byte ed25519 seed.
+    ///
+    /// Deterministic, so tests and golden-vector checks can pin a key
+    /// without storing a secret: the seed *is* the secret.
+    #[must_use]
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self::from_signing_key(SigningKey::from_bytes(&seed))
+    }
+
+    /// Builds a signer from a Stellar `S...` secret seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SorochargeError::InvalidSecretSeed`] if `secret_seed` is not
+    /// a decodable `S...` seed. The error carries no key material.
+    pub fn from_secret_seed(secret_seed: &str) -> Result<Self, SorochargeError> {
+        let stellar_strkey::ed25519::PrivateKey(raw_seed) =
+            stellar_strkey::ed25519::PrivateKey::from_string(secret_seed)
+                .map_err(|_| SorochargeError::InvalidSecretSeed)?;
+        Ok(Self::from_seed(raw_seed))
+    }
+}
+
+/// Prints only the public address, never the secret key. A derived `Debug`
+/// would print the raw signing key bytes.
+impl core::fmt::Debug for Ed25519Signer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ed25519Signer")
+            .field("address", &self.address.to_string())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Signer for Ed25519Signer {
+    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+        Ok(self.signing_key.sign(preimage).to_bytes())
+    }
+
+    fn address(&self) -> Address {
+        self.address.clone()
+    }
+}
+
 /// A `SorobanAuthorizationEntry` that carries a valid signature on the node
 /// matching its signer's address, ready to serialize to XDR and submit.
 ///
@@ -85,28 +163,12 @@ pub trait Signer: Send + Sync {
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 /// use sorocharge_signer::{
-///     build_charge_entry, parse_address, sign_entry, Address, ChargeParams, CredentialKind,
-///     SorochargeError, Signer,
+///     build_charge_entry, parse_address, sign_entry, ChargeParams, CredentialKind, Ed25519Signer,
+///     Signer,
 /// };
-/// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 ///
-/// struct LocalSigner(SigningKey);
-///
-/// impl Signer for LocalSigner {
-///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-///         Ok(self.0.sign(preimage).to_bytes())
-///     }
-///
-///     fn address(&self) -> Address {
-///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-///             self.0.verifying_key().to_bytes(),
-///         ))))
-///     }
-/// }
-///
-/// let signer = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// let signer = Ed25519Signer::from_seed([0x11; 32]);
 /// let params = ChargeParams {
 ///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
 ///     amount: 1_500,
@@ -156,17 +218,161 @@ impl SignedEntry {
         &self.0
     }
 
-    /// Wraps an entry that already carries a signature — typically one a
-    /// facilitator or payee received over the wire from a payer, rather
-    /// than one this process signed itself — so it can be checked with
-    /// [`crate::verify_entry`].
+    /// Wraps an entry that already carries a signature without validating
+    /// its structure.
     ///
-    /// This performs no validation: it does not check the entry actually
-    /// carries a non-placeholder signature, let alone a valid one.
-    /// `verify_entry` is what proves that.
+    /// This performs no validation: it does not reject `SourceAccount`
+    /// credentials, out-of-order or duplicate delegates, or an entry with no
+    /// signature on any node, let alone check that a signature is valid.
+    /// **Prefer [`SignedEntry::try_from_xdr`] for any entry decoded from the
+    /// wire** — especially a client-supplied one — because that constructor
+    /// rejects structurally impossible entries with a specific error. Keep
+    /// this unchecked form only where the structural invariants are already
+    /// known or are deliberately the thing under test: an entry built or
+    /// signed in this process, or a test constructing a malformed entry to
+    /// prove a downstream check rejects it.
     #[must_use]
     pub fn from_xdr(entry: SorobanAuthorizationEntry) -> Self {
         Self(entry)
+    }
+
+    /// Wraps an entry decoded from the wire, rejecting structurally
+    /// impossible entries before `verify_entry` ever sees them.
+    ///
+    /// An entry claiming to be signed must be able to be so: this constructor
+    /// checks all of the following structural invariants and fails with a
+    /// distinct error for each.
+    ///
+    /// - `SourceAccount` credentials are rejected with
+    ///   [`SorochargeError::UnsupportedCredentialType`]: this library never
+    ///   signs or verifies them.
+    /// - The same delegate address listed more than once (at the top level or
+    ///   in a nested list) is rejected with
+    ///   [`SorochargeError::DuplicateDelegateSigner`].
+    /// - Delegate signers out of ascending XDR-encoded address order are
+    ///   rejected with [`SorochargeError::UnsortedDelegateSigners`], matching
+    ///   CAP-71-01's ordering rule.
+    /// - An entry where no signable node carries a signature is rejected with
+    ///   [`SorochargeError::UnsignedEntry`]. A placeholder (`ScVal::Void`, an
+    ///   empty `ScVal::Vec`, or `ScVal::Vec(None)`) does not count as a
+    ///   signature; `verify_entry` still decides whether any attached
+    ///   signature is cryptographically valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns one of the four variants above for the corresponding
+    /// structural problem, or [`SorochargeError::XdrEncodingFailed`] if a
+    /// delegate address cannot be encoded for the ordering check.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use sorocharge_signer::{
+    ///     build_charge_entry, parse_address, sign_entry, ChargeParams, CredentialKind,
+    ///     Ed25519Signer, SignedEntry, SorochargeError, Signer,
+    /// };
+    ///
+    /// let signer = Ed25519Signer::from_seed([0x11; 32]);
+    /// let params = ChargeParams {
+    ///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
+    ///     amount: 1_500,
+    ///     payer: signer.address(),
+    ///     recipient: parse_address("GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N")?,
+    ///     valid_until_ledger: 1_000,
+    /// };
+    ///
+    /// // An unsigned entry is structurally impossible as a `SignedEntry`.
+    /// let unsigned = build_charge_entry(&params, CredentialKind::Legacy)?;
+    /// let err = SignedEntry::try_from_xdr(unsigned.as_xdr().clone()).unwrap_err();
+    /// assert_eq!(err, SorochargeError::UnsignedEntry);
+    ///
+    /// // After signing, the same check succeeds.
+    /// let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015")?;
+    /// let wrapped = SignedEntry::try_from_xdr(signed.as_xdr().clone())?;
+    /// assert_eq!(wrapped, signed);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_from_xdr(entry: SorobanAuthorizationEntry) -> Result<Self, SorochargeError> {
+        match &entry.credentials {
+            SorobanCredentials::SourceAccount => {
+                return Err(SorochargeError::UnsupportedCredentialType)
+            }
+            SorobanCredentials::Address(credentials) => {
+                if !Self::node_carries_signature(&credentials.signature) {
+                    return Err(SorochargeError::UnsignedEntry);
+                }
+            }
+            SorobanCredentials::AddressV2(credentials) => {
+                if !Self::node_carries_signature(&credentials.signature) {
+                    return Err(SorochargeError::UnsignedEntry);
+                }
+            }
+            SorobanCredentials::AddressWithDelegates(credentials) => {
+                let mut any_signature =
+                    Self::node_carries_signature(&credentials.address_credentials.signature);
+                if Self::delegates_carry_signature(credentials.delegates.as_slice())? {
+                    any_signature = true;
+                }
+                if !any_signature {
+                    return Err(SorochargeError::UnsignedEntry);
+                }
+            }
+        }
+        Ok(Self(entry))
+    }
+
+    /// Whether `signature` is anything other than the unsigned placeholder this
+    /// library's builders leave behind (`ScVal::Void` for delegates, an empty
+    /// `ScVal::Vec` for the top-level address node).
+    fn node_carries_signature(signature: &ScVal) -> bool {
+        match signature {
+            ScVal::Void => false,
+            ScVal::Vec(None) => false,
+            ScVal::Vec(Some(vec)) => !vec.0.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Validates a delegate list's ordering and uniqueness (recursing into nested
+    /// delegate lists), and reports whether any node in it carries a signature.
+    fn delegates_carry_signature(
+        delegates: &[SorobanDelegateSignature],
+    ) -> Result<bool, SorochargeError> {
+        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(delegates.len());
+        for delegate in delegates {
+            let bytes = delegate.address.to_xdr(Limits::none()).map_err(|e| {
+                SorochargeError::XdrEncodingFailed {
+                    reason: format!("failed to encode delegate address: {e}"),
+                }
+            })?;
+            encoded.push(bytes);
+        }
+
+        let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        for bytes in &encoded {
+            if !seen.insert(bytes.as_slice()) {
+                return Err(SorochargeError::DuplicateDelegateSigner);
+            }
+        }
+        if encoded
+            .windows(2)
+            .any(|pair| matches!(pair, [first, second] if first >= second))
+        {
+            return Err(SorochargeError::UnsortedDelegateSigners);
+        }
+
+        let mut any_signature = false;
+        for delegate in delegates {
+            if Self::node_carries_signature(&delegate.signature) {
+                any_signature = true;
+            }
+            if Self::delegates_carry_signature(delegate.nested_delegates.as_slice())? {
+                any_signature = true;
+            }
+        }
+        Ok(any_signature)
     }
 
     /// The ledger number this entry's signature expires at, read back off the
@@ -495,28 +701,13 @@ fn sign_with_delegates(
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 /// use sorocharge_signer::{
-///     build_charge_entry, parse_address, sign_entry, Address, ChargeParams, CredentialKind,
-///     SorochargeError, Signer,
+///     build_charge_entry, parse_address, sign_entry, ChargeParams, CredentialKind, Ed25519Signer,
+///     Signer,
 /// };
-/// use stellar_xdr::{AccountId, PublicKey, ScAddress, SorobanCredentials, Uint256};
+/// use stellar_xdr::SorobanCredentials;
 ///
-/// struct LocalSigner(SigningKey);
-///
-/// impl Signer for LocalSigner {
-///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-///         Ok(self.0.sign(preimage).to_bytes())
-///     }
-///
-///     fn address(&self) -> Address {
-///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-///             self.0.verifying_key().to_bytes(),
-///         ))))
-///     }
-/// }
-///
-/// let signer = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+/// let signer = Ed25519Signer::from_seed([0x11; 32]);
 /// let params = ChargeParams {
 ///     asset_contract: parse_address("CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH")?,
 ///     amount: 1_500_000,
@@ -599,24 +790,6 @@ mod golden_vector_tests {
             .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"))
     }
 
-    /// A fixed-seed ed25519 signer matching the `payerKeypair` that
-    /// `generate.mjs` derives via `Keypair.fromRawEd25519Seed`, so both
-    /// sides sign with the identical key.
-    struct FixedSeedSigner {
-        signing_key: SigningKey,
-        address: Address,
-    }
-
-    impl Signer for FixedSeedSigner {
-        fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-            Ok(self.signing_key.sign(preimage).to_bytes())
-        }
-
-        fn address(&self) -> Address {
-            self.address.clone()
-        }
-    }
-
     #[test]
     fn legacy_sign_entry_matches_reference_sdk_byte_for_byte() {
         let fixture = load_signed_fixture("legacy_transfer_signed");
@@ -634,12 +807,14 @@ mod golden_vector_tests {
             .expect("build_charge_entry_with_nonce should succeed for legacy credentials");
 
         // The same 32-byte seed generate.mjs passes to Keypair.fromRawEd25519Seed
-        // for the payer, so both sides sign with the identical key.
-        let signing_key = SigningKey::from_bytes(&[0x11u8; 32]);
-        let signer = FixedSeedSigner {
-            signing_key,
-            address: params.payer.clone(),
-        };
+        // for the payer, so both sides sign with the identical key. Built
+        // through the public `S...` secret-seed constructor, so this golden
+        // vector also proves `Ed25519Signer`'s signature matches the SDK.
+        let signer = Ed25519Signer::from_secret_seed(
+            "SAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDBNT",
+        )
+        .expect("fixture payer secret seed should decode");
+        assert_eq!(signer.address(), params.payer);
 
         let signed = sign_entry(unsigned, &signer, &fixture.network_passphrase)
             .expect("sign_entry should succeed against a matching signer address");
@@ -682,14 +857,7 @@ mod golden_vector_tests {
         let unsigned = build_charge_entry_with_nonce(&params, CredentialKind::Legacy, 1).unwrap();
 
         // A signer for an address other than the payer's.
-        let signing_key = SigningKey::from_bytes(&[0x99u8; 32]);
-        let wrong_address: Address = "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
-            .parse()
-            .unwrap();
-        let signer = FixedSeedSigner {
-            signing_key,
-            address: wrong_address,
-        };
+        let signer = Ed25519Signer::from_seed([0x99u8; 32]);
 
         let result = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015");
 
@@ -724,10 +892,18 @@ mod golden_vector_tests {
         let unsigned =
             build_charge_entry_with_nonce(&params, CredentialKind::AddressV2, 1).unwrap();
         let contract = "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH";
-        let signer = FixedSeedSigner {
-            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
-            address: contract.parse().unwrap(),
-        };
+        struct ContractAddressSigner(Address);
+        impl Signer for ContractAddressSigner {
+            fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+                Ok(SigningKey::from_bytes(&[0x11u8; 32])
+                    .sign(preimage)
+                    .to_bytes())
+            }
+            fn address(&self) -> Address {
+                self.0.clone()
+            }
+        }
+        let signer = ContractAddressSigner(contract.parse().unwrap());
 
         let result = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015");
 
@@ -787,16 +963,7 @@ mod golden_vector_tests {
             1,
         )
         .unwrap();
-        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
-        let address = ScAddress::Account(stellar_xdr::AccountId(
-            stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(
-                signing_key.verifying_key().to_bytes(),
-            )),
-        ));
-        let signer = FixedSeedSigner {
-            signing_key,
-            address,
-        };
+        let signer = Ed25519Signer::from_seed([0x77u8; 32]);
 
         let result = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015");
 
@@ -836,7 +1003,22 @@ mod golden_vector_tests {
         assert!(matches!(params.payer, ScAddress::Contract(_)));
         let unsigned = build_charge_entry_with_nonce(&params, CredentialKind::AddressV2, 1)
             .expect("contract-payer entry should build");
-        let signer = FixedSeedSigner {
+        struct ContractPayerSigner {
+            signing_key: SigningKey,
+            address: Address,
+        }
+
+        impl Signer for ContractPayerSigner {
+            fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+                Ok(self.signing_key.sign(preimage).to_bytes())
+            }
+
+            fn address(&self) -> Address {
+                self.address.clone()
+            }
+        }
+
+        let signer = ContractPayerSigner {
             signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
             address: params.payer.clone(),
         };
@@ -933,6 +1115,205 @@ mod from_xdr_audit_tests {
         assert_eq!(
             original_bytes, round_trip_bytes,
             "from_xdr must not mutate the entry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod try_from_xdr_tests {
+    use super::*;
+    use crate::entry::{build_charge_entry_with_nonce, ChargeParams, CredentialKind};
+
+    const NETWORK: &str = "Test SDF Network ; September 2015";
+
+    fn params(payer: Address) -> ChargeParams {
+        ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1_000_000,
+            payer,
+            recipient: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+                .parse()
+                .unwrap(),
+            valid_until_ledger: 500,
+        }
+    }
+
+    fn signed_with(signer: &Ed25519Signer, kind: CredentialKind) -> SorobanAuthorizationEntry {
+        let params = params(signer.address());
+        let unsigned = build_charge_entry_with_nonce(&params, kind, 7).unwrap();
+        sign_entry(unsigned, signer, NETWORK)
+            .expect("sign_entry should succeed")
+            .as_xdr()
+            .clone()
+    }
+
+    /// Builds a signed delegated entry whose top-level address is a separate
+    /// payer and whose delegate nodes are `delegates`, signed by `signer`
+    /// (which must be one of them).
+    fn delegated_signed(
+        delegates: &[Ed25519Signer],
+        signer: &Ed25519Signer,
+    ) -> SorobanAuthorizationEntry {
+        // Not 0x22: that key is the recipient in params(), and a payer that
+        // is also the recipient is refused (issue #466).
+        let payer = Ed25519Signer::from_seed([0x55u8; 32]).address();
+        let signers = delegates
+            .iter()
+            .map(|delegate| delegate.address())
+            .collect();
+        let unsigned =
+            build_charge_entry_with_nonce(&params(payer), CredentialKind::Delegated { signers }, 7)
+                .unwrap();
+        sign_entry(unsigned, signer, NETWORK)
+            .expect("sign_entry should succeed for a delegate")
+            .as_xdr()
+            .clone()
+    }
+
+    #[test]
+    fn accepts_valid_signed_entries_for_every_credential_kind() {
+        let payer = Ed25519Signer::from_seed([0x11u8; 32]);
+        assert!(SignedEntry::try_from_xdr(signed_with(&payer, CredentialKind::Legacy)).is_ok());
+        assert!(SignedEntry::try_from_xdr(signed_with(&payer, CredentialKind::AddressV2)).is_ok());
+
+        let delegate = Ed25519Signer::from_seed([0x33u8; 32]);
+        let delegated = delegated_signed(std::slice::from_ref(&delegate), &delegate);
+        assert!(SignedEntry::try_from_xdr(delegated).is_ok());
+    }
+
+    #[test]
+    fn rejects_source_account_credentials() {
+        let payer = Ed25519Signer::from_seed([0x11u8; 32]);
+        let mut entry = signed_with(&payer, CredentialKind::Legacy);
+        entry.credentials = SorobanCredentials::SourceAccount;
+
+        assert_eq!(
+            SignedEntry::try_from_xdr(entry).unwrap_err(),
+            SorochargeError::UnsupportedCredentialType
+        );
+    }
+
+    #[test]
+    fn rejects_unsigned_legacy_and_address_v2_entries() {
+        let payer = Ed25519Signer::from_seed([0x11u8; 32]);
+        for kind in [CredentialKind::Legacy, CredentialKind::AddressV2] {
+            let unsigned = build_charge_entry_with_nonce(&params(payer.address()), kind, 7)
+                .expect("build unsigned entry");
+            assert_eq!(
+                SignedEntry::try_from_xdr(unsigned.as_xdr().clone()).unwrap_err(),
+                SorochargeError::UnsignedEntry
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsigned_delegated_entry() {
+        let delegate = Ed25519Signer::from_seed([0x33u8; 32]);
+        let payer = Ed25519Signer::from_seed([0x55u8; 32]).address();
+        let unsigned = build_charge_entry_with_nonce(
+            &params(payer),
+            CredentialKind::Delegated {
+                signers: vec![delegate.address()],
+            },
+            7,
+        )
+        .expect("build unsigned delegated entry");
+
+        assert_eq!(
+            SignedEntry::try_from_xdr(unsigned.as_xdr().clone()).unwrap_err(),
+            SorochargeError::UnsignedEntry
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_delegate_signers() {
+        let first = Ed25519Signer::from_seed([0x33u8; 32]);
+        let second = Ed25519Signer::from_seed([0x44u8; 32]);
+        let signed = delegated_signed(&[Ed25519Signer::from_seed([0x33u8; 32]), second], &first);
+        let SorobanCredentials::AddressWithDelegates(mut credentials) = signed.credentials.clone()
+        else {
+            panic!("expected AddressWithDelegates credentials");
+        };
+        let duplicate = credentials
+            .delegates
+            .first()
+            .expect("signed delegated entry has delegates")
+            .clone();
+        credentials.delegates = vec![duplicate.clone(), duplicate]
+            .try_into()
+            .expect("two delegates fit");
+        let entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::AddressWithDelegates(credentials),
+            root_invocation: signed.root_invocation,
+        };
+
+        assert_eq!(
+            SignedEntry::try_from_xdr(entry).unwrap_err(),
+            SorochargeError::DuplicateDelegateSigner
+        );
+    }
+
+    #[test]
+    fn rejects_unsorted_delegate_signers() {
+        let first = Ed25519Signer::from_seed([0x33u8; 32]);
+        let second = Ed25519Signer::from_seed([0x44u8; 32]);
+        let signed = delegated_signed(&[Ed25519Signer::from_seed([0x33u8; 32]), second], &first);
+        let SorobanCredentials::AddressWithDelegates(mut credentials) = signed.credentials.clone()
+        else {
+            panic!("expected AddressWithDelegates credentials");
+        };
+        let mut reversed: Vec<SorobanDelegateSignature> =
+            credentials.delegates.iter().cloned().collect();
+        reversed.reverse();
+        credentials.delegates = reversed.try_into().expect("two delegates fit");
+        let entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::AddressWithDelegates(credentials),
+            root_invocation: signed.root_invocation,
+        };
+
+        assert_eq!(
+            SignedEntry::try_from_xdr(entry).unwrap_err(),
+            SorochargeError::UnsortedDelegateSigners
+        );
+    }
+}
+
+#[cfg(test)]
+mod ed25519_signer_tests {
+    use super::*;
+
+    #[test]
+    fn from_secret_seed_derives_the_same_address_as_the_raw_seed() {
+        let from_seed = Ed25519Signer::from_secret_seed(
+            "SAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDBNT",
+        )
+        .expect("valid S... seed");
+        let from_bytes = Ed25519Signer::from_seed([0x11u8; 32]);
+        assert_eq!(from_seed.address(), from_bytes.address());
+        assert_eq!(
+            from_seed.sign_preimage(&[0x42; 32]).unwrap(),
+            from_bytes.sign_preimage(&[0x42; 32]).unwrap()
+        );
+    }
+
+    #[test]
+    fn from_secret_seed_rejects_a_bad_strkey_without_echoing_it() {
+        let result = Ed25519Signer::from_secret_seed("not-a-secret-seed");
+        assert!(matches!(result, Err(SorochargeError::InvalidSecretSeed)));
+        let error = result.unwrap_err().to_string();
+        assert!(!error.contains("not-a-secret-seed"));
+    }
+
+    #[test]
+    fn debug_output_never_prints_key_material() {
+        let signer = Ed25519Signer::from_seed([0x11u8; 32]);
+        let debug = format!("{signer:?}");
+        assert_eq!(
+            debug,
+            format!("Ed25519Signer {{ address: \"{}\", .. }}", signer.address()),
+            "Debug must show the public address and nothing else"
         );
     }
 }
