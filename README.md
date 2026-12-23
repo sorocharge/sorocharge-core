@@ -15,13 +15,16 @@ protocol mechanics, integration guides, and the complete API reference.
 ```
 sorocharge-signer   the shared engine: build/sign/verify a SEP-41 transfer
                      authorization entry, for every CAP-71 credential shape
+sorocharge-tx        shared SEP-41 transaction construction and parsing
 sorocharge-x402      x402 protocol v2, "exact" scheme, on Stellar
 sorocharge-mpp       MPP's "stellar" payment method, "charge" intent
 ```
 
-`sorocharge-x402` and `sorocharge-mpp` depend on `sorocharge-signer`;
-`sorocharge-signer` depends on neither of them, and knows nothing about
-either protocol's wire format.
+Both protocol adapters use `sorocharge-signer` for authorization entries and
+the internal `sorocharge-tx` crate for shared transaction construction and
+parsing. Each adapter supplies its own allowed credential kinds;
+`sorocharge-signer` remains independent of both protocols and their wire
+formats.
 
 ## What's implemented
 
@@ -223,6 +226,10 @@ application already runs. See
 - Neither protocol crate ever emits a delegated-signer
   (`AddressWithDelegates`) credential: x402's `exact` scheme on Stellar
   explicitly forbids it, and MPP's spec doesn't mention it at all.
+- `sorocharge-signer` supports flat CAP-71 delegate lists only. It rejects
+  nested delegates at import, signing, and verification boundaries with
+  `NestedDelegatesUnsupported`; nested signer trees are not treated as flat
+  lists because that would silently omit part of the authorization policy.
 - `sign_entry` and `verify_entry` both take an explicit
   `network_passphrase`: the signature payload is network-bound
   (`sha256(network_passphrase)` is baked into what gets signed), so there

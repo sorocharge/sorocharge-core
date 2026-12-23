@@ -159,7 +159,9 @@ pub enum CredentialKind {
     /// `SOROBAN_CREDENTIALS_ADDRESS_WITH_DELEGATES` (CAP-71 delegated
     /// signers): the payer address's credential is satisfied by signatures
     /// from one or more delegate addresses instead of, or in addition to,
-    /// the payer's own key.
+    /// the payer's own key. This supports only flat delegate lists; nested
+    /// CAP-71 delegates are rejected with
+    /// [`SorochargeError::NestedDelegatesUnsupported`].
     Delegated { signers: Vec<Address> },
 }
 
@@ -475,7 +477,7 @@ pub(crate) fn build_charge_entry_with_nonce(
 #[cfg(test)]
 mod golden_vector_tests {
     use super::*;
-    use crate::sign::{sign_entry, Ed25519Signer};
+    use crate::sign::{sign_entry, signing_payload, Ed25519Signer, SignedEntry};
     use crate::verify::verify_entry;
     use serde::Deserialize;
     use stellar_xdr::{Limits, ReadXdr, WriteXdr};
@@ -495,6 +497,8 @@ mod golden_vector_tests {
         nonce: String,
         #[serde(default)]
         delegate_signers: Vec<String>,
+        #[serde(default)]
+        signing_payload_hex: String,
         #[serde(default)]
         signing_payload_sha256: String,
         #[serde(default)]
@@ -575,6 +579,34 @@ mod golden_vector_tests {
             checked > 0,
             "no fixtures were checked — {fixtures_dir} looks empty, so the pin is not actually enforced"
         );
+    }
+
+    fn assert_unsigned_fixture_matches(name: &str, credential: CredentialKind) -> Fixture {
+        let fixture = load_fixture(name);
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse().unwrap(),
+            recipient: fixture.recipient.parse().unwrap(),
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        let unsigned =
+            build_charge_entry_with_nonce(&params, credential, fixture.nonce.parse().unwrap())
+                .expect("build entry from reference fixture");
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode");
+        let actual_bytes = unsigned
+            .as_xdr()
+            .to_xdr(Limits::none())
+            .expect("constructed entry should encode");
+        let expected_bytes = expected
+            .to_xdr(Limits::none())
+            .expect("decoded fixture should re-encode");
+        assert_eq!(actual_bytes, expected_bytes, "{name} XDR differs from SDK");
+        fixture
     }
 
     /// Encodes each address to its XDR bytes — the exact sort key the
@@ -757,6 +789,144 @@ mod golden_vector_tests {
             payload_hex, fixture.signing_payload_sha256,
             "signing_payload for an AddressV2 contract payer must match the reference SDK's preimage hash"
         );
+    }
+
+    #[test]
+    fn contract_recipient_fixtures_match_reference_sdk_for_each_credential_kind() {
+        for (name, kind) in [
+            ("legacy_transfer_contract_recipient", CredentialKind::Legacy),
+            (
+                "address_v2_transfer_contract_recipient",
+                CredentialKind::AddressV2,
+            ),
+        ] {
+            let fixture = assert_unsigned_fixture_matches(name, kind);
+            assert!(
+                matches!(
+                    fixture.recipient.parse::<ScAddress>().unwrap(),
+                    ScAddress::Contract(_)
+                ),
+                "{name} must pay a contract address"
+            );
+        }
+
+        let fixture = load_fixture("delegated_transfer_contract_recipient");
+        let signers = fixture
+            .delegate_signers
+            .iter()
+            .map(|address| address.parse::<ScAddress>().unwrap())
+            .collect();
+        let fixture = assert_unsigned_fixture_matches(
+            "delegated_transfer_contract_recipient",
+            CredentialKind::Delegated { signers },
+        );
+        assert!(
+            matches!(
+                fixture.recipient.parse::<ScAddress>().unwrap(),
+                ScAddress::Contract(_)
+            ),
+            "delegated contract-recipient fixture must pay a contract address"
+        );
+    }
+
+    #[test]
+    fn verify_accepts_sdk_signed_contract_recipient_fixture() {
+        #[derive(Deserialize)]
+        struct SignedFixture {
+            asset_contract: String,
+            payer: String,
+            recipient: String,
+            amount: String,
+            valid_until_ledger: u32,
+            network_passphrase: String,
+            signed_entry_xdr_base64: String,
+        }
+
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/legacy_transfer_contract_recipient_signed.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read fixture {path}: {e}"));
+        let fixture: SignedFixture = serde_json::from_str(&contents)
+            .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"));
+        let recipient: ScAddress = fixture.recipient.parse().unwrap();
+        assert!(
+            matches!(recipient, ScAddress::Contract(_)),
+            "signed fixture must pay a contract address"
+        );
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse().unwrap(),
+            recipient,
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        let xdr = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.signed_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("signed fixture XDR should decode");
+        let signed = SignedEntry::try_from_xdr(xdr).expect("flat entry should be supported");
+
+        assert!(verify_entry(
+            &signed,
+            &params,
+            fixture.valid_until_ledger - 1,
+            &fixture.network_passphrase,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn nonce_and_ledger_boundaries_match_reference_entry_and_signing_payload() {
+        let cases = [
+            ("legacy_nonce_negative_one", -1_i64, 123_456),
+            ("legacy_nonce_i64_min", i64::MIN, 123_456),
+            ("legacy_nonce_i64_max", i64::MAX, 123_456),
+            ("legacy_ledger_zero", 42_i64, 0),
+            ("legacy_ledger_u32_max", 42_i64, u32::MAX),
+        ];
+
+        for (name, expected_nonce, expected_ledger) in cases {
+            let fixture = assert_unsigned_fixture_matches(name, CredentialKind::Legacy);
+            assert_eq!(fixture.nonce.parse::<i64>().unwrap(), expected_nonce);
+            assert_eq!(fixture.valid_until_ledger, expected_ledger);
+            assert_eq!(fixture.signing_payload_hex.len(), 64);
+
+            let params = ChargeParams {
+                asset_contract: fixture.asset_contract.parse().unwrap(),
+                amount: fixture.amount.parse().unwrap(),
+                payer: fixture.payer.parse().unwrap(),
+                recipient: fixture.recipient.parse().unwrap(),
+                valid_until_ledger: fixture.valid_until_ledger,
+            };
+            let unsigned =
+                build_charge_entry_with_nonce(&params, CredentialKind::Legacy, expected_nonce)
+                    .expect("boundary entry should build");
+            let actual_payload = signing_payload(
+                &unsigned.as_xdr().credentials,
+                &unsigned.as_xdr().root_invocation,
+                "Test SDF Network ; September 2015",
+            )
+            .expect("boundary signing payload should encode");
+            let expected_payload: Vec<u8> = fixture
+                .signing_payload_hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let byte = std::str::from_utf8(pair).expect("fixture hex should be ASCII");
+                    u8::from_str_radix(byte, 16).expect("fixture should contain valid hex")
+                })
+                .collect();
+            assert_eq!(
+                actual_payload.as_slice(),
+                expected_payload.as_slice(),
+                "{name} signing payload differs from SDK"
+            );
+        }
     }
 
     #[test]

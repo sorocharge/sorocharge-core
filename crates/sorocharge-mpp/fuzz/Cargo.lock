@@ -2059,6 +2059,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sorocharge-signer",
+ "sorocharge-tx",
  "stellar-rpc-client",
  "stellar-xdr",
  "tokio",
@@ -2085,6 +2086,14 @@ dependencies = [
  "stellar-strkey",
  "stellar-xdr",
  "tokio",
+]
+
+[[package]]
+name = "sorocharge-tx"
+version = "0.2.0"
+dependencies = [
+ "sorocharge-signer",
+ "stellar-xdr",
 ]
 
 [[package]]

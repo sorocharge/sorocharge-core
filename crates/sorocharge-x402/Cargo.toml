@@ -11,6 +11,7 @@ categories = ["web-programming", "network-programming", "finance", "authenticati
 
 [dependencies]
 sorocharge-signer = { version = "0.2.0", path = "../sorocharge-signer", features = ["http"] }
+sorocharge-tx = { version = "0.2.0", path = "../sorocharge-tx" }
 stellar-xdr = { workspace = true }
 stellar-rpc-client = { workspace = true }
 stellar-strkey = { workspace = true }

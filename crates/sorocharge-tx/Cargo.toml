@@ -1,0 +1,17 @@
+[package]
+name = "sorocharge-tx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared SEP-41 transaction construction and parsing for sorocharge protocol adapters"
+keywords = ["stellar", "soroban", "sep-41", "payments"]
+categories = ["cryptography", "finance", "network-programming"]
+
+[dependencies]
+sorocharge-signer = { version = "0.2.0", path = "../sorocharge-signer" }
+stellar-xdr = { workspace = true }
+
+[lints]
+workspace = true

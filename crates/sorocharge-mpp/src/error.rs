@@ -610,6 +610,24 @@ impl From<SorochargeError> for MppError {
     }
 }
 
+impl From<sorocharge_tx::Error> for MppError {
+    fn from(error: sorocharge_tx::Error) -> Self {
+        match error {
+            sorocharge_tx::Error::XdrEncodingFailed { reason } => {
+                Self::XdrEncodingFailed { reason }
+            }
+            sorocharge_tx::Error::UnexpectedTransactionShape { reason } => {
+                Self::UnexpectedTransactionShape { reason }
+            }
+            sorocharge_tx::Error::ForbiddenCredentialType => Self::ForbiddenCredentialType,
+            sorocharge_tx::Error::UnsupportedSignerAddress => Self::XdrEncodingFailed {
+                reason: "signer must be an Ed25519 account".to_string(),
+            },
+            sorocharge_tx::Error::Signing(error) => Self::from(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod problem_details_tests {
     use super::*;

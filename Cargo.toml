@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sorocharge-signer",
+    "crates/sorocharge-tx",
     "crates/sorocharge-x402",
     "crates/sorocharge-mpp",
 ]

@@ -3,16 +3,20 @@
 //! unsponsored (pull, fully-signed real transaction) variants, plus
 //! server-side parsing and settlement rebuilding.
 
-use sorocharge_signer::{Address, ChargeParams, SignedEntry, Signer};
+use sorocharge_signer::{ChargeParams, SignedEntry, Signer};
 use stellar_xdr::{
-    AccountId, DecoratedSignature, HostFunction, Int128Parts, InvokeContractArgs,
-    InvokeHostFunctionOp, Memo, MuxedAccount, Operation, OperationBody, Preconditions, PublicKey,
-    ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
-    SorobanAuthorizationEntry, SorobanCredentials, SorobanTransactionData, TimeBounds, TimePoint,
-    Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
+    AccountId, Memo, MuxedAccount, Operation, Preconditions, PublicKey, SequenceNumber,
+    SorobanAuthorizationEntry, SorobanTransactionData, TimeBounds, TimePoint, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
 };
 
 use crate::error::MppError;
+pub use sorocharge_tx::TransferArgs;
+
+#[cfg(test)]
+use sorocharge_signer::Address;
+#[cfg(test)]
+use stellar_xdr::{ScAddress, SorobanCredentials};
 
 /// The all-zeros account: the required placeholder transaction source for
 /// sponsored (`feePayer: true`) pull-mode payments, which the server
@@ -25,47 +29,11 @@ fn xdr_err(reason: impl Into<String>) -> MppError {
     }
 }
 
-fn transfer_symbol() -> Result<ScSymbol, MppError> {
-    "transfer"
-        .try_into()
-        .map(ScSymbol)
-        .map_err(|_| xdr_err("\"transfer\" symbol"))
-}
-
-fn build_transfer_host_function(params: &ChargeParams) -> Result<HostFunction, MppError> {
-    let amount_parts = Int128Parts {
-        hi: (params.amount >> 64) as i64,
-        lo: (params.amount & (u64::MAX as i128)) as u64,
-    };
-    let args: VecM<ScVal> = vec![
-        ScVal::Address(params.payer.clone()),
-        ScVal::Address(params.recipient.clone()),
-        ScVal::I128(amount_parts),
-    ]
-    .try_into()
-    .map_err(|_| xdr_err("transfer args"))?;
-    Ok(HostFunction::InvokeContract(InvokeContractArgs {
-        contract_address: params.asset_contract.clone(),
-        function_name: transfer_symbol()?,
-        args,
-    }))
-}
-
 fn build_invoke_operation(
     params: &ChargeParams,
     signed_entry: &SignedEntry,
 ) -> Result<Operation, MppError> {
-    let host_function = build_transfer_host_function(params)?;
-    let auth: VecM<SorobanAuthorizationEntry> = vec![signed_entry.as_xdr().clone()]
-        .try_into()
-        .map_err(|_| xdr_err("auth entries"))?;
-    Ok(Operation {
-        source_account: None,
-        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-            host_function,
-            auth,
-        }),
-    })
+    sorocharge_tx::build_invoke_operation(params, signed_entry).map_err(Into::into)
 }
 
 /// Builds the sponsored-flow (`feePayer: true`) transaction: the all-zeros
@@ -127,20 +95,6 @@ pub(crate) fn build_unsponsored_transaction(
     })
 }
 
-/// The `(contract, from, to, amount)` a SEP-41 `transfer` invocation
-/// authorizes.
-///
-/// `pub` only so the `fuzzing`-gated re-export in `lib.rs` can name it; the
-/// enclosing `tx` module is private, so this is not part of the crate's
-/// normal public surface.
-#[derive(Debug)]
-pub struct TransferArgs {
-    pub asset_contract: Address,
-    pub from: Address,
-    pub to: Address,
-    pub amount: i128,
-}
-
 /// Parses `envelope` as exactly one `invokeHostFunction` operation
 /// authorizing a bare SEP-41 `transfer(from, to, amount)`, with exactly one
 /// authorization entry using the legacy `sorobanCredentialsAddress`
@@ -151,71 +105,11 @@ pub struct TransferArgs {
 pub fn parse_payment_transaction(
     envelope: &TransactionEnvelope,
 ) -> Result<(TransferArgs, Transaction, SorobanAuthorizationEntry), MppError> {
-    let TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) = envelope else {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected a v1 (ENVELOPE_TYPE_TX) transaction envelope".to_string(),
-        });
-    };
-    let [operation] = tx.operations.as_slice() else {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected exactly one operation".to_string(),
-        });
-    };
-    let OperationBody::InvokeHostFunction(invoke_op) = &operation.body else {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected an invokeHostFunction operation".to_string(),
-        });
-    };
-    let HostFunction::InvokeContract(invoke_args) = &invoke_op.host_function else {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected hostFunctionTypeInvokeContract".to_string(),
-        });
-    };
-    if invoke_args.function_name != transfer_symbol()? {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected function \"transfer\"".to_string(),
-        });
-    }
-    let [ScVal::Address(from), ScVal::Address(to), ScVal::I128(amount_parts)] =
-        invoke_args.args.as_slice()
-    else {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected exactly 3 args: address, address, i128".to_string(),
-        });
-    };
-    let amount = (i128::from(amount_parts.hi) << 64) | i128::from(amount_parts.lo);
-
-    let [auth_entry] = invoke_op.auth.as_slice() else {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "expected exactly one authorization entry".to_string(),
-        });
-    };
-    if !auth_entry.root_invocation.sub_invocations.is_empty() {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "authorization entry must not contain sub-invocations".to_string(),
-        });
-    }
-    let expected_function = stellar_xdr::SorobanAuthorizedFunction::ContractFn(invoke_args.clone());
-    if auth_entry.root_invocation.function != expected_function {
-        return Err(MppError::UnexpectedTransactionShape {
-            reason: "authorization entry's invocation does not match the operation's call"
-                .to_string(),
-        });
-    }
-    if !matches!(auth_entry.credentials, SorobanCredentials::Address(_)) {
-        return Err(MppError::ForbiddenCredentialType);
-    }
-
-    Ok((
-        TransferArgs {
-            asset_contract: invoke_args.contract_address.clone(),
-            from: from.clone(),
-            to: to.clone(),
-            amount,
-        },
-        tx.clone(),
-        auth_entry.clone(),
-    ))
+    sorocharge_tx::parse_payment_transaction(
+        envelope,
+        &[sorocharge_tx::AllowedCredentialKind::Legacy],
+    )
+    .map_err(Into::into)
 }
 
 /// Parses the payment transaction recorded by Stellar RPC for push mode.
@@ -248,19 +142,14 @@ pub(crate) fn rebuild_for_settlement(
     soroban_data: SorobanTransactionData,
     max_time_unix: u64,
 ) -> Transaction {
-    let AccountId(PublicKey::PublicKeyTypeEd25519(source_key)) = source;
-    Transaction {
-        source_account: MuxedAccount::Ed25519(source_key),
+    sorocharge_tx::rebuild_for_settlement(
+        tx,
+        source,
         fee,
         seq_num,
-        cond: Preconditions::Time(TimeBounds {
-            min_time: TimePoint(0),
-            max_time: TimePoint(max_time_unix),
-        }),
-        memo: Memo::None,
-        operations: tx.operations.clone(),
-        ext: TransactionExt::V1(soroban_data),
-    }
+        TransactionExt::V1(soroban_data),
+        max_time_unix,
+    )
 }
 
 /// Signs `tx` for submission over its network-identified hash, producing a
@@ -270,36 +159,9 @@ pub(crate) fn sign_transaction(
     signer: &dyn Signer,
     network_id: [u8; 32],
 ) -> Result<TransactionEnvelope, MppError> {
-    let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(public_key)))) =
-        signer.address()
-    else {
-        return Err(xdr_err("signer must be an Ed25519 account"));
-    };
-    let hash = tx
-        .hash(network_id)
-        .map_err(|e| xdr_err(format!("transaction hash: {e}")))?;
-    let raw_signature = signer.sign_preimage(&hash)?;
-    let hint = SignatureHint([
-        public_key[28],
-        public_key[29],
-        public_key[30],
-        public_key[31],
-    ]);
-    let decorated = DecoratedSignature {
-        hint,
-        signature: Signature(
-            raw_signature
-                .to_vec()
-                .try_into()
-                .map_err(|_| xdr_err("signature bytes"))?,
-        ),
-    };
-    Ok(TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx,
-        signatures: vec![decorated]
-            .try_into()
-            .map_err(|_| xdr_err("signatures"))?,
-    }))
+    sorocharge_tx::sign_transaction(tx, signer, network_id)
+        .map(TransactionEnvelope::Tx)
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

@@ -39,6 +39,9 @@ pub enum SorochargeError {
     /// node: every address node (and every delegate) still holds the unsigned
     /// placeholder (`ScVal::Void` or an empty `ScVal::Vec`).
     UnsignedEntry,
+    /// The entry uses nested CAP-71 delegate nodes, which this crate does
+    /// not yet interpret or authorize.
+    NestedDelegatesUnsupported,
     /// The entry's `valid_until_ledger` has already passed `current_ledger`.
     ExpiredEntry {
         valid_until_ledger: u32,
@@ -230,6 +233,9 @@ impl fmt::Display for SorochargeError {
                 write!(f, "delegated credential lists delegate signers out of order")
             }
             Self::UnsignedEntry => write!(f, "entry carries no signature on any node"),
+            Self::NestedDelegatesUnsupported => {
+                write!(f, "nested delegated credentials are not supported")
+            }
             Self::ExpiredEntry {
                 valid_until_ledger,
                 current_ledger,

@@ -243,6 +243,9 @@ impl SignedEntry {
     /// checks all of the following structural invariants and fails with a
     /// distinct error for each.
     ///
+    /// - Nested CAP-71 delegates are rejected with
+    ///   [`SorochargeError::NestedDelegatesUnsupported`]: this library does not
+    ///   interpret them.
     /// - `SourceAccount` credentials are rejected with
     ///   [`SorochargeError::UnsupportedCredentialType`]: this library never
     ///   signs or verifies them.
@@ -260,7 +263,7 @@ impl SignedEntry {
     ///
     /// # Errors
     ///
-    /// Returns one of the four variants above for the corresponding
+    /// Returns one of the five variants above for the corresponding
     /// structural problem, or [`SorochargeError::XdrEncodingFailed`] if a
     /// delegate address cannot be encoded for the ordering check.
     ///
@@ -295,6 +298,9 @@ impl SignedEntry {
     /// # }
     /// ```
     pub fn try_from_xdr(entry: SorobanAuthorizationEntry) -> Result<Self, SorochargeError> {
+        // This crate does not interpret nested CAP-71 delegates, so an entry
+        // using them is refused outright rather than read as a flat list.
+        reject_nested_delegates(&entry.credentials)?;
         match &entry.credentials {
             SorobanCredentials::SourceAccount => {
                 return Err(SorochargeError::UnsupportedCredentialType)
@@ -634,6 +640,22 @@ fn sign_matching_node(
     }
 }
 
+pub(crate) fn reject_nested_delegates(
+    credentials: &SorobanCredentials,
+) -> Result<(), SorochargeError> {
+    let has_nested_delegates = match credentials {
+        SorobanCredentials::AddressWithDelegates(credentials) => credentials
+            .delegates
+            .iter()
+            .any(|delegate| !delegate.nested_delegates.is_empty()),
+        _ => false,
+    };
+    if has_nested_delegates {
+        return Err(SorochargeError::NestedDelegatesUnsupported);
+    }
+    Ok(())
+}
+
 fn sign_with_delegates(
     mut credentials: SorobanAddressCredentialsWithDelegates,
     target: &Address,
@@ -692,6 +714,8 @@ fn sign_with_delegates(
 /// Returns [`SorochargeError::UnsupportedSignerAddress`] if `signer`'s
 /// address is not an Ed25519 account, [`SorochargeError::UnsupportedCredentialType`]
 /// if `entry` carries `SourceAccount` credentials,
+/// [`SorochargeError::NestedDelegatesUnsupported`] if a delegated credential
+/// contains nested delegates,
 /// [`SorochargeError::NoMatchingCredentialNode`] if `signer`'s address
 /// matches no signable node in `entry`, and whatever error `signer` itself
 /// returns from [`Signer::sign_preimage`] (conventionally
@@ -730,6 +754,7 @@ pub fn sign_entry(
     signer: &dyn Signer,
     network_passphrase: &str,
 ) -> Result<SignedEntry, SorochargeError> {
+    reject_nested_delegates(&entry.0.credentials)?;
     let SorobanAuthorizationEntry {
         credentials,
         root_invocation,
@@ -1062,7 +1087,26 @@ mod golden_vector_tests {
 #[cfg(test)]
 mod from_xdr_audit_tests {
     use super::*;
-    use crate::entry::{build_charge_entry, ChargeParams, CredentialKind};
+    use crate::entry::{
+        build_charge_entry, build_charge_entry_with_nonce, ChargeParams, CredentialKind,
+        UnsignedEntry,
+    };
+    use ed25519_dalek::{Signer as DalekSigner, SigningKey};
+    use stellar_xdr::{AccountId, PublicKey, ScAddress, SorobanDelegateSignature, Uint256, VecM};
+
+    struct LocalSigner(SigningKey);
+
+    impl Signer for LocalSigner {
+        fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+            Ok(self.0.sign(preimage).to_bytes())
+        }
+
+        fn address(&self) -> Address {
+            ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                self.0.verifying_key().to_bytes(),
+            ))))
+        }
+    }
 
     fn test_params() -> ChargeParams {
         ChargeParams {
@@ -1116,6 +1160,88 @@ mod from_xdr_audit_tests {
             original_bytes, round_trip_bytes,
             "from_xdr must not mutate the entry"
         );
+    }
+
+    #[test]
+    fn nested_delegates_are_rejected_by_all_signer_entry_points() {
+        let signer = LocalSigner(SigningKey::from_bytes(&[0x44; 32]));
+        let params = ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1_000,
+            payer: "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
+                .parse()
+                .unwrap(),
+            recipient: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+                .parse()
+                .unwrap(),
+            valid_until_ledger: 500,
+        };
+        let unsigned = build_charge_entry_with_nonce(
+            &params,
+            CredentialKind::Delegated {
+                signers: vec![signer.address()],
+            },
+            42,
+        )
+        .expect("delegated entry should build");
+        let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015")
+            .expect("flat delegated entry should sign");
+        let mut xdr_entry = signed.as_xdr().clone();
+        let stellar_xdr::SorobanCredentials::AddressWithDelegates(mut credentials) =
+            xdr_entry.credentials
+        else {
+            panic!("expected delegated credentials");
+        };
+        let mut delegates: Vec<_> = credentials.delegates.iter().cloned().collect();
+        let delegate = delegates.first_mut().expect("one delegate was built");
+        delegate.nested_delegates = vec![SorobanDelegateSignature {
+            address: signer.address(),
+            signature: ScVal::Void,
+            nested_delegates: VecM::default(),
+        }]
+        .try_into()
+        .expect("one nested delegate fits in XDR");
+        credentials.delegates = delegates
+            .try_into()
+            .expect("the existing delegate list fits in XDR");
+        xdr_entry.credentials = stellar_xdr::SorobanCredentials::AddressWithDelegates(credentials);
+
+        assert!(matches!(
+            SignedEntry::try_from_xdr(xdr_entry.clone()),
+            Err(SorochargeError::NestedDelegatesUnsupported)
+        ));
+        assert_eq!(
+            sign_entry(
+                UnsignedEntry(xdr_entry.clone()),
+                &signer,
+                "Test SDF Network ; September 2015"
+            ),
+            Err(SorochargeError::NestedDelegatesUnsupported)
+        );
+
+        let unvalidated = SignedEntry::from_xdr(xdr_entry);
+        assert!(matches!(
+            crate::verify_entry(
+                &unvalidated,
+                &params,
+                10,
+                "Test SDF Network ; September 2015"
+            ),
+            Err(SorochargeError::NestedDelegatesUnsupported)
+        ));
+        assert!(matches!(
+            crate::verify_delegated_threshold(
+                &unvalidated,
+                &params,
+                10,
+                "Test SDF Network ; September 2015",
+                &[(signer.address(), 1)],
+                1
+            ),
+            Err(SorochargeError::NestedDelegatesUnsupported)
+        ));
     }
 }
 
