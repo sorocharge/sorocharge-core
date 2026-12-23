@@ -82,17 +82,23 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo build --locked -p sorocharge-x402 --examples
 
+      # The steps from here on run whatever the builds did (`!cancelled()`),
+      # so a crate that fails to build still lets the other crate's flow run.
       - name: Install Node.js
+        if: ${{ !cancelled() }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
       - name: Install the network setup script's dependencies
+        id: setup_deps
+        if: ${{ !cancelled() }}
         working-directory: tests/quickstart_smoke
         run: npm ci
 
       - name: Wait for the network, fund the accounts, deploy the native asset contract
         id: network
+        if: ${{ !cancelled() && steps.setup_deps.outcome == 'success' }}
         working-directory: tests/quickstart_smoke
         # Writes the accounts' (masked) seeds and the asset contract address
         # to $GITHUB_ENV for the steps below.
