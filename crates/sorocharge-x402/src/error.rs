@@ -2,6 +2,8 @@ use core::fmt;
 
 use sorocharge_signer::{PolicyViolation, SorochargeError};
 
+use crate::reason::ReasonCode;
+
 /// Every failure `sorocharge-x402` can produce, on either the client or the
 /// facilitator side. Each variant names one specific, actionable failure —
 /// no bare `String` or `anyhow::Error` at this boundary, and no catch-all.
@@ -391,6 +393,10 @@ pub enum X402Error {
     /// credential *has* been sent to that origin, which may already have
     /// settled it. As with [`X402Error::UnexpectedStatusAfterPayment`], do not
     /// re-sign and resend without first confirming on-chain whether it settled.
+    /// The facilitator rejected a payment for the reason `code` names, the
+    /// x402 reason code `/verify` and `/settle` report (issue #421).
+    /// `reason` is the detail, kept locally and never sent on the wire.
+    Rejected { code: ReasonCode, reason: String },
     RedirectRefusedAfterPayment {
         status: u16,
         location: Option<String>,
@@ -544,6 +550,7 @@ impl fmt::Display for X402Error {
             Self::SpendingPolicyViolation(violation) => {
                 write!(f, "payment refused before signing: {violation}")
             }
+            Self::Rejected { code, reason } => write!(f, "payment rejected ({code}): {reason}"),
             Self::RedirectRefused { status, location } => write!(
                 f,
                 "the unpaid request was redirected ({status}{}); redirects are not followed, \
@@ -558,6 +565,99 @@ impl fmt::Display for X402Error {
                 location_suffix(location.as_deref())
             ),
         }
+    }
+}
+
+impl X402Error {
+    /// The x402 reason code a facilitator reports for this error in
+    /// `invalidReason` or `errorReason` (issue #421). Errors that only a
+    /// client can hit, and failures no code describes, fall back to
+    /// [`ReasonCode::UnexpectedVerifyError`]; [`Facilitator::settle`]
+    /// reports its own failures with [`ReasonCode::UnexpectedSettleError`]
+    /// instead.
+    ///
+    /// [`Facilitator::settle`]: crate::Facilitator::settle
+    pub fn reason_code(&self) -> ReasonCode {
+        match self {
+            Self::Rejected { code, .. } => *code,
+            Self::UnsupportedNetwork { .. } => ReasonCode::InvalidNetwork,
+            Self::InvalidScheme { .. } => ReasonCode::UnsupportedScheme,
+            Self::InvalidAmount { .. } => ReasonCode::WrongAmount,
+            Self::InvalidAsset { .. } => ReasonCode::WrongAsset,
+            Self::InvalidPayTo { .. } => ReasonCode::WrongRecipient,
+            Self::XdrDecodingFailed { .. } | Self::InvalidPaymentPayload { .. } => {
+                ReasonCode::PayloadMalformed
+            }
+            Self::UnexpectedTransactionShape { reason } => shape_code(reason),
+            Self::ForbiddenCredentialType => ReasonCode::UnsupportedCredentialType,
+            Self::FacilitatorAddressConflict => ReasonCode::UnsafeTxOrOpSource,
+            Self::UnsponsoredFeesUnsupported => ReasonCode::UnsupportedPaymentFlow,
+            Self::FeeExceedsCeiling { .. } => ReasonCode::FeeExceedsMaximum,
+            Self::RequestedTimeoutIsZero
+            | Self::RequestedTimeoutExceedsCeiling { .. }
+            | Self::InvalidMaxTimeoutSeconds { .. } => ReasonCode::InvalidPaymentRequirements,
+            Self::Signing(error) => signer_code(error),
+            Self::SettlementFailed { .. } | Self::SettledTransferMismatch { .. } => {
+                ReasonCode::TransactionFailed
+            }
+            Self::SettlementUnknown { .. } => ReasonCode::SettlementPending,
+            _ => ReasonCode::UnexpectedVerifyError,
+        }
+    }
+}
+
+/// The code for a [`sorocharge_tx::parse_payment_transaction`] shape check.
+fn shape_code(reason: &str) -> ReasonCode {
+    use sorocharge_tx::shape;
+    match reason {
+        shape::NOT_V1_ENVELOPE => ReasonCode::PayloadMalformed,
+        shape::NOT_ONE_OPERATION | shape::NOT_INVOKE_HOST_FUNCTION | shape::NOT_INVOKE_CONTRACT => {
+            ReasonCode::WrongOperation
+        }
+        shape::NOT_TRANSFER | shape::BAD_TRANSFER_ARGS => ReasonCode::WrongFunctionName,
+        shape::NOT_ONE_AUTH_ENTRY => ReasonCode::NoAuthEntries,
+        shape::HAS_SUB_INVOCATIONS => ReasonCode::HasSubinvocations,
+        // The entry signs something other than the transfer it rides on,
+        // so the payer has not signed this payment.
+        shape::AUTH_INVOCATION_MISMATCH => ReasonCode::MissingPayerSignature,
+        _ => ReasonCode::PayloadMalformed,
+    }
+}
+
+/// The code for a `sorocharge-signer` error raised while checking a
+/// payment's authorization entry or its simulated effects.
+pub(crate) fn signer_code(error: &SorochargeError) -> ReasonCode {
+    match error {
+        SorochargeError::UnsupportedCredentialType => ReasonCode::UnsupportedCredentialType,
+        SorochargeError::UnsignedEntry
+        | SorochargeError::InvalidSignature
+        | SorochargeError::NoMatchingCredentialNode
+        | SorochargeError::PayerMismatch => ReasonCode::MissingPayerSignature,
+        SorochargeError::EmptyDelegateSigners
+        | SorochargeError::DuplicateDelegateSigner
+        | SorochargeError::PayerAsDelegate
+        | SorochargeError::UnsortedDelegateSigners
+        | SorochargeError::NestedDelegatesUnsupported => ReasonCode::UnexpectedPendingSignatures,
+        SorochargeError::ExpiredEntry { .. }
+        | SorochargeError::ExpirationExceedsAllowance { .. } => {
+            ReasonCode::SignatureExpirationTooFar
+        }
+        SorochargeError::UnexpectedInvocationShape => ReasonCode::WrongFunctionName,
+        SorochargeError::AssetMismatch => ReasonCode::WrongAsset,
+        SorochargeError::AmountMismatch | SorochargeError::AmountNonPositive => {
+            ReasonCode::WrongAmount
+        }
+        SorochargeError::RecipientMismatch | SorochargeError::PayerEqualsRecipient => {
+            ReasonCode::WrongRecipient
+        }
+        SorochargeError::SimulationEventsMalformed { .. } => ReasonCode::EventNotTransfer,
+        SorochargeError::UnexpectedBalanceChange { .. } => ReasonCode::MultipleTransfers,
+        SorochargeError::ExpectedTransferMissing => ReasonCode::NoTransferEvents,
+        SorochargeError::InvalidAddress { .. } | SorochargeError::XdrEncodingFailed { .. } => {
+            ReasonCode::PayloadMalformed
+        }
+        SorochargeError::SigningFailed { .. } => ReasonCode::TransactionSigningFailed,
+        _ => ReasonCode::UnexpectedVerifyError,
     }
 }
 
@@ -595,6 +695,242 @@ impl From<sorocharge_tx::Error> for X402Error {
                 reason: "facilitator signer must be an Ed25519 account".to_string(),
             },
             sorocharge_tx::Error::Signing(error) => Self::from(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod reason_code_tests {
+    use super::*;
+    use sorocharge_tx::shape;
+
+    fn s() -> String {
+        "x".to_string()
+    }
+
+    /// Every variant's code (issue #421). Adding a variant without adding it
+    /// here fails `every_variant_is_listed` below.
+    fn cases() -> Vec<(X402Error, ReasonCode)> {
+        use ReasonCode as C;
+        use X402Error as E;
+        vec![
+            (
+                E::HttpRequestFailed { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::HttpClientBuildFailed { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::InvalidRequestHeader { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (E::StreamingBodyNotSupported, C::UnexpectedVerifyError),
+            (
+                E::UnexpectedStatus { status: 500 },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::UnexpectedStatusAfterPayment {
+                    status: 500,
+                    reason: None,
+                    body: None,
+                },
+                C::UnexpectedVerifyError,
+            ),
+            (E::MissingPaymentRequiredHeader, C::UnexpectedVerifyError),
+            (
+                E::InvalidPaymentResponse { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::InvalidPaymentRequired { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (E::NoAcceptablePaymentRequirements, C::UnexpectedVerifyError),
+            (E::UnsupportedNetwork { network: s() }, C::InvalidNetwork),
+            (E::InvalidAmount { amount: s() }, C::WrongAmount),
+            (E::InvalidAsset { asset: s() }, C::WrongAsset),
+            (E::InvalidPayTo { pay_to: s() }, C::WrongRecipient),
+            (E::InvalidScheme { scheme: s() }, C::UnsupportedScheme),
+            (
+                E::InvalidMaxTimeoutSeconds {
+                    max_timeout_seconds: 0,
+                },
+                C::InvalidPaymentRequirements,
+            ),
+            (E::RequestedTimeoutIsZero, C::InvalidPaymentRequirements),
+            (
+                E::RequestedTimeoutExceedsCeiling {
+                    requested_seconds: 2,
+                    ceiling_seconds: 1,
+                },
+                C::InvalidPaymentRequirements,
+            ),
+            (E::Signing(SorochargeError::AmountMismatch), C::WrongAmount),
+            (
+                E::XdrEncodingFailed { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::InvalidPaymentPayload { reason: s() },
+                C::PayloadMalformed,
+            ),
+            (E::XdrDecodingFailed { reason: s() }, C::PayloadMalformed),
+            (
+                E::UnexpectedTransactionShape {
+                    reason: shape::NOT_TRANSFER.to_string(),
+                },
+                C::WrongFunctionName,
+            ),
+            (E::ForbiddenCredentialType, C::UnsupportedCredentialType),
+            (E::FacilitatorAddressConflict, C::UnsafeTxOrOpSource),
+            (E::RpcFailed { reason: s() }, C::UnexpectedVerifyError),
+            (E::RpcTimeout { method: s() }, C::UnexpectedVerifyError),
+            (
+                E::FeeExceedsCeiling {
+                    fee_stroops: 2,
+                    ceiling_stroops: 1,
+                },
+                C::FeeExceedsMaximum,
+            ),
+            (E::SettlementFailed { reason: s() }, C::TransactionFailed),
+            (
+                E::SettledTransferMismatch {
+                    transaction_hash: s(),
+                    reason: s(),
+                },
+                C::TransactionFailed,
+            ),
+            (
+                E::SettlementUnknown {
+                    reason: s(),
+                    transaction: None,
+                },
+                C::SettlementPending,
+            ),
+            (E::UnsponsoredFeesUnsupported, C::UnsupportedPaymentFlow),
+            (
+                E::SettlementStoreFailed { reason: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::ResourceUrlMismatch {
+                    requested: s(),
+                    offered: s(),
+                },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::DuplicateNetwork { network: s() },
+                C::UnexpectedVerifyError,
+            ),
+            (E::NoNetworksConfigured, C::UnexpectedVerifyError),
+            (
+                E::SpendingPolicyViolation(PolicyViolation::AssetNotAllowed { asset: s() }),
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::Rejected {
+                    code: C::WrongRecipient,
+                    reason: s(),
+                },
+                C::WrongRecipient,
+            ),
+            (
+                E::RedirectRefused {
+                    status: 302,
+                    location: None,
+                },
+                C::UnexpectedVerifyError,
+            ),
+            (
+                E::RedirectRefusedAfterPayment {
+                    status: 302,
+                    location: None,
+                },
+                C::UnexpectedVerifyError,
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_variant_reports_its_code() {
+        for (error, code) in cases() {
+            assert_eq!(error.reason_code(), code, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_variant_is_listed() {
+        // Exhaustive on purpose: a new variant stops this compiling until
+        // it gets a code above.
+        for (error, _) in cases() {
+            match error {
+                X402Error::HttpRequestFailed { .. }
+                | X402Error::HttpClientBuildFailed { .. }
+                | X402Error::InvalidRequestHeader { .. }
+                | X402Error::StreamingBodyNotSupported
+                | X402Error::UnexpectedStatus { .. }
+                | X402Error::UnexpectedStatusAfterPayment { .. }
+                | X402Error::MissingPaymentRequiredHeader
+                | X402Error::InvalidPaymentResponse { .. }
+                | X402Error::InvalidPaymentRequired { .. }
+                | X402Error::NoAcceptablePaymentRequirements
+                | X402Error::UnsupportedNetwork { .. }
+                | X402Error::InvalidAmount { .. }
+                | X402Error::InvalidAsset { .. }
+                | X402Error::InvalidPayTo { .. }
+                | X402Error::InvalidScheme { .. }
+                | X402Error::InvalidMaxTimeoutSeconds { .. }
+                | X402Error::RequestedTimeoutIsZero
+                | X402Error::RequestedTimeoutExceedsCeiling { .. }
+                | X402Error::Signing(_)
+                | X402Error::XdrEncodingFailed { .. }
+                | X402Error::InvalidPaymentPayload { .. }
+                | X402Error::XdrDecodingFailed { .. }
+                | X402Error::UnexpectedTransactionShape { .. }
+                | X402Error::ForbiddenCredentialType
+                | X402Error::FacilitatorAddressConflict
+                | X402Error::RpcFailed { .. }
+                | X402Error::RpcTimeout { .. }
+                | X402Error::FeeExceedsCeiling { .. }
+                | X402Error::SettlementFailed { .. }
+                | X402Error::SettledTransferMismatch { .. }
+                | X402Error::SettlementUnknown { .. }
+                | X402Error::UnsponsoredFeesUnsupported
+                | X402Error::SettlementStoreFailed { .. }
+                | X402Error::ResourceUrlMismatch { .. }
+                | X402Error::DuplicateNetwork { .. }
+                | X402Error::NoNetworksConfigured
+                | X402Error::SpendingPolicyViolation(_)
+                | X402Error::Rejected { .. }
+                | X402Error::RedirectRefused { .. }
+                | X402Error::RedirectRefusedAfterPayment { .. } => {}
+            }
+        }
+        assert_eq!(cases().len(), 40);
+    }
+
+    #[test]
+    fn each_shape_check_reports_its_code() {
+        use ReasonCode as C;
+        for (reason, code) in [
+            (shape::NOT_V1_ENVELOPE, C::PayloadMalformed),
+            (shape::NOT_ONE_OPERATION, C::WrongOperation),
+            (shape::NOT_INVOKE_HOST_FUNCTION, C::WrongOperation),
+            (shape::NOT_INVOKE_CONTRACT, C::WrongOperation),
+            (shape::NOT_TRANSFER, C::WrongFunctionName),
+            (shape::BAD_TRANSFER_ARGS, C::WrongFunctionName),
+            (shape::NOT_ONE_AUTH_ENTRY, C::NoAuthEntries),
+            (shape::HAS_SUB_INVOCATIONS, C::HasSubinvocations),
+            (shape::AUTH_INVOCATION_MISMATCH, C::MissingPayerSignature),
+        ] {
+            let error = X402Error::UnexpectedTransactionShape {
+                reason: reason.to_string(),
+            };
+            assert_eq!(error.reason_code(), code, "{reason}");
         }
     }
 }

@@ -491,6 +491,8 @@ pub struct PaymentPayload {
 #[serde(rename_all = "camelCase")]
 pub struct SettlementResponse {
     pub success: bool,
+    /// The x402 reason code (see [`crate::ReasonCode`]) when `success` is
+    /// false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -500,6 +502,10 @@ pub struct SettlementResponse {
     pub network: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<String>,
+    /// The full error behind `error_reason`, for logs. Never serialized: it
+    /// can carry internal detail a remote party should not see.
+    #[serde(skip)]
+    pub detail: Option<String>,
 }
 
 /// Where a settlement stands when its transaction hash is looked up, so a
@@ -543,10 +549,16 @@ pub enum SettlementStatus {
 #[serde(rename_all = "camelCase")]
 pub struct VerifyResponse {
     pub is_valid: bool,
+    /// The x402 reason code (see [`crate::ReasonCode`]) when `is_valid` is
+    /// false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payer: Option<String>,
+    /// The full error behind `invalid_reason`, for logs. Never serialized:
+    /// it can carry internal detail a remote party should not see.
+    #[serde(skip)]
+    pub detail: Option<String>,
 }
 
 /// The JSON body a resource server sends to a facilitator's `/verify` or

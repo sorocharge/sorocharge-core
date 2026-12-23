@@ -25,8 +25,9 @@ use stellar_xdr::{
 };
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::error::X402Error;
+use crate::error::{signer_code, X402Error};
 use crate::network::caip2_for_passphrase;
+use crate::reason::ReasonCode;
 use crate::settlement::{
     ClaimGuard, InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState,
     SettlementStore,
@@ -241,6 +242,20 @@ enum Simulate {
 /// was or may have been submitted and its outcome is not known) and
 /// [`X402Error::SettlementStoreFailed`] (the record that prevents a double
 /// submission could not be written or read).
+/// A rejection that reports `code` on the wire and keeps `reason` locally.
+fn reject(code: ReasonCode, reason: impl Into<String>) -> X402Error {
+    X402Error::Rejected {
+        code,
+        reason: reason.into(),
+    }
+}
+
+/// A `sorocharge-signer` error from checking the entry or its effects, as a
+/// rejection with the matching reason code.
+fn signer_rejection(error: sorocharge_signer::SorochargeError) -> X402Error {
+    reject(signer_code(&error), error.to_string())
+}
+
 fn settle_outcome(
     network: &str,
     params: &ChargeParams,
@@ -253,29 +268,54 @@ fn settle_outcome(
         ) => Err(e),
         Err(e) => Ok(SettlementResponse {
             amount: Some(params.amount.to_string()),
-            ..failure(
-                network,
-                Some(params.payer.to_string()),
-                String::new(),
-                e.to_string(),
-            )
+            ..failure(network, Some(params.payer.to_string()), String::new(), &e)
         }),
     }
 }
 
+/// A failed settlement for `error`: its reason code on the wire, its full
+/// text kept locally in `detail` (issue #421).
 fn failure(
     network: &str,
     payer: Option<String>,
     transaction: String,
-    reason: String,
+    error: &X402Error,
+) -> SettlementResponse {
+    failure_with(
+        network,
+        payer,
+        transaction,
+        settle_code(error),
+        error.to_string(),
+    )
+}
+
+/// A failed settlement with an explicit code and detail.
+fn failure_with(
+    network: &str,
+    payer: Option<String>,
+    transaction: String,
+    code: ReasonCode,
+    detail: String,
 ) -> SettlementResponse {
     SettlementResponse {
         success: false,
-        error_reason: Some(reason),
+        error_reason: Some(code.as_str().to_string()),
         payer,
         transaction,
         network: network.to_string(),
         amount: None,
+        detail: Some(detail),
+    }
+}
+
+/// `error`'s reason code as `/settle` reports it: a verification failure
+/// keeps its own code, and anything without one is an unexpected settle
+/// error rather than a verify error.
+fn settle_code(error: &X402Error) -> ReasonCode {
+    match error.reason_code() {
+        ReasonCode::UnexpectedVerifyError => ReasonCode::UnexpectedSettleError,
+        code => code,
     }
 }
 
@@ -561,43 +601,59 @@ impl<'a> Facilitator<'a> {
         request: &VerifyRequest,
     ) -> Result<(&NetworkState<'a>, DecodedPayment), X402Error> {
         if request.x402_version != 2 {
-            return Err(X402Error::InvalidPaymentPayload {
-                reason: format!("unsupported x402Version {}", request.x402_version),
-            });
+            return Err(reject(
+                ReasonCode::InvalidX402Version,
+                format!("unsupported x402Version {}", request.x402_version),
+            ));
         }
         if request.payment_payload.accepted.scheme != "exact"
             || request.payment_requirements.scheme != "exact"
         {
-            return Err(X402Error::InvalidPaymentPayload {
-                reason: "expected scheme \"exact\"".to_string(),
-            });
+            return Err(reject(
+                ReasonCode::UnsupportedScheme,
+                "expected scheme \"exact\"",
+            ));
         }
         if request.payment_payload.accepted.network != request.payment_requirements.network {
-            return Err(X402Error::InvalidPaymentPayload {
-                reason: "payload.accepted.network does not match paymentRequirements.network"
-                    .to_string(),
-            });
+            return Err(reject(
+                ReasonCode::NetworkMismatch,
+                "payload.accepted.network does not match paymentRequirements.network",
+            ));
         }
         // The payload must echo the deal it accepted (issue #474): a client
         // that signed for other terms than the server is settling has not
         // agreed to them, even when the transfer itself matches.
         let accepted = &request.payment_payload.accepted;
         let required = &request.payment_requirements;
-        for (field, matches) in [
-            ("amount", accepted.amount == required.amount),
-            ("asset", accepted.asset == required.asset),
-            ("payTo", accepted.pay_to == required.pay_to),
+        for (field, matches, code) in [
+            (
+                "amount",
+                accepted.amount == required.amount,
+                ReasonCode::WrongAmount,
+            ),
+            (
+                "asset",
+                accepted.asset == required.asset,
+                ReasonCode::WrongAsset,
+            ),
+            (
+                "payTo",
+                accepted.pay_to == required.pay_to,
+                ReasonCode::WrongRecipient,
+            ),
+            // The client signed for a different validity window, so its
+            // payload does not describe this deal.
             (
                 "maxTimeoutSeconds",
                 accepted.max_timeout_seconds == required.max_timeout_seconds,
+                ReasonCode::InvalidPayload,
             ),
         ] {
             if !matches {
-                return Err(X402Error::InvalidPaymentPayload {
-                    reason: format!(
-                        "payload.accepted.{field} does not match paymentRequirements.{field}"
-                    ),
-                });
+                return Err(reject(
+                    code,
+                    format!("payload.accepted.{field} does not match paymentRequirements.{field}"),
+                ));
             }
         }
         let network = self.network_for(&request.payment_requirements.network)?;
@@ -625,12 +681,22 @@ impl<'a> Facilitator<'a> {
         let credential = credential_address_and_nonce(&auth_entry.credentials);
         for lane in &network.lanes {
             let own = lane.signer.address();
-            if op_source.is_some_and(|source| tx_source_matches(source, &own))
+            let conflict = if op_source.is_some_and(|source| tx_source_matches(source, &own))
                 || tx_source_matches(&tx.source_account, &own)
-                || transfer.from == own
-                || credential.is_some_and(|(address, _)| *address == own)
             {
-                return Err(X402Error::FacilitatorAddressConflict);
+                Some(ReasonCode::UnsafeTxOrOpSource)
+            } else if transfer.from == own {
+                Some(ReasonCode::FacilitatorIsPayer)
+            } else if credential.is_some_and(|(address, _)| *address == own) {
+                Some(ReasonCode::FacilitatorInAuth)
+            } else {
+                None
+            };
+            if let Some(code) = conflict {
+                return Err(reject(
+                    code,
+                    X402Error::FacilitatorAddressConflict.to_string(),
+                ));
             }
         }
 
@@ -691,34 +757,44 @@ impl<'a> Facilitator<'a> {
             });
         }
 
-        let asset_contract =
-            requirements
-                .asset
-                .parse()
-                .map_err(|_| X402Error::InvalidPaymentPayload {
-                    reason: format!("invalid asset address: {}", requirements.asset),
-                })?;
-        let amount = requirements
-            .amount
-            .parse()
-            .map_err(|_| X402Error::InvalidPaymentPayload {
-                reason: format!("invalid amount: {}", requirements.amount),
-            })?;
-        let recipient =
-            requirements
-                .pay_to
-                .parse()
-                .map_err(|_| X402Error::InvalidPaymentPayload {
-                    reason: format!("invalid payTo address: {}", requirements.pay_to),
-                })?;
+        let asset_contract = requirements.asset.parse().map_err(|_| {
+            reject(
+                ReasonCode::WrongAsset,
+                format!("invalid asset address: {}", requirements.asset),
+            )
+        })?;
+        let amount = requirements.amount.parse().map_err(|_| {
+            reject(
+                ReasonCode::WrongAmount,
+                format!("invalid amount: {}", requirements.amount),
+            )
+        })?;
+        let recipient = requirements.pay_to.parse().map_err(|_| {
+            reject(
+                ReasonCode::WrongRecipient,
+                format!("invalid payTo address: {}", requirements.pay_to),
+            )
+        })?;
 
-        if transfer.asset_contract != asset_contract
-            || transfer.amount != amount
-            || transfer.to != recipient
-        {
-            return Err(X402Error::InvalidPaymentPayload {
-                reason: "transaction's transfer does not match paymentRequirements".to_string(),
-            });
+        for (field, matches, code) in [
+            (
+                "asset",
+                transfer.asset_contract == asset_contract,
+                ReasonCode::WrongAsset,
+            ),
+            (
+                "recipient",
+                transfer.to == recipient,
+                ReasonCode::WrongRecipient,
+            ),
+            ("amount", transfer.amount == amount, ReasonCode::WrongAmount),
+        ] {
+            if !matches {
+                return Err(reject(
+                    code,
+                    format!("transaction's transfer {field} does not match paymentRequirements"),
+                ));
+            }
         }
 
         let current_ledger = self
@@ -757,20 +833,15 @@ impl<'a> Facilitator<'a> {
         };
         // try_from_xdr refuses malformed wire entries (unsorted or duplicate
         // delegates, no signature at all) before verification (issue #382).
-        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
-            X402Error::InvalidPaymentPayload {
-                reason: e.to_string(),
-            }
-        })?;
+        let signed_entry =
+            SignedEntry::try_from_xdr(auth_entry.clone()).map_err(signer_rejection)?;
         verify_entry(
             &signed_entry,
             &params,
             current_ledger,
             &network.network_passphrase,
         )
-        .map_err(|e| X402Error::InvalidPaymentPayload {
-            reason: e.to_string(),
-        })?;
+        .map_err(signer_rejection)?;
 
         if simulate == Simulate::No {
             return Ok(params);
@@ -782,9 +853,10 @@ impl<'a> Facilitator<'a> {
             )
             .await?;
         if let Some(error) = simulation.error {
-            return Err(X402Error::InvalidPaymentPayload {
-                reason: format!("simulation failed: {error}"),
-            });
+            return Err(reject(
+                ReasonCode::SimulationFailed,
+                format!("simulation failed: {error}"),
+            ));
         }
         verify_transfer_effects(
             &simulation.events,
@@ -793,9 +865,7 @@ impl<'a> Facilitator<'a> {
             &params.recipient,
             params.amount,
         )
-        .map_err(|e| X402Error::InvalidPaymentPayload {
-            reason: e.to_string(),
-        })?;
+        .map_err(signer_rejection)?;
 
         Ok(params)
     }
@@ -876,11 +946,13 @@ impl<'a> Facilitator<'a> {
                 is_valid: true,
                 invalid_reason: None,
                 payer: Some(params.payer.to_string()),
+                detail: None,
             }),
             Err(e) => Ok(VerifyResponse {
                 is_valid: false,
-                invalid_reason: Some(e.to_string()),
+                invalid_reason: Some(e.reason_code().as_str().to_string()),
                 payer: None,
+                detail: Some(e.to_string()),
             }),
         }
     }
@@ -966,7 +1038,7 @@ impl<'a> Facilitator<'a> {
         let network = request.payment_requirements.network.as_str();
         let (network_state, payment) = match self.decode(request) {
             Ok(decoded) => decoded,
-            Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
+            Err(e) => return Ok(failure(network, None, String::new(), &e)),
         };
         let key = payment.settlement_key()?;
         let fingerprint = payment.fingerprint(request)?;
@@ -1001,7 +1073,7 @@ impl<'a> Facilitator<'a> {
                 // A duplicate may have landed since the lookup above;
                 // report its outcome instead of this error.
                 Err(_) if self.store.get(&key)?.is_some() => continue,
-                Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
+                Err(e) => return Ok(failure(network, None, String::new(), &e)),
             };
 
             // Claimed only now that the signature is verified, so a forged
@@ -1034,10 +1106,11 @@ impl<'a> Facilitator<'a> {
     ) -> Result<Option<SettlementResponse>, X402Error> {
         let requirements = &request.payment_requirements;
         if record.fingerprint != fingerprint {
-            return Ok(Some(failure(
+            return Ok(Some(failure_with(
                 &requirements.network,
                 None,
                 String::new(),
+                ReasonCode::UnexpectedSettleError,
                 "authorization nonce was already used by a different payment".to_string(),
             )));
         }
@@ -1079,6 +1152,7 @@ impl<'a> Facilitator<'a> {
         };
         let outcome = match response.status.as_str() {
             "SUCCESS" => SettlementResponse {
+                detail: None,
                 success: true,
                 error_reason: None,
                 payer: Some(key.payer.clone()),
@@ -1086,11 +1160,12 @@ impl<'a> Facilitator<'a> {
                 network: requirements.network.clone(),
                 amount: Some(requirements.amount.clone()),
             },
-            "FAILED" => failure(
+            "FAILED" => failure_with(
                 &requirements.network,
                 Some(key.payer.clone()),
                 transaction,
-                "FAILED".to_string(),
+                ReasonCode::TransactionFailed,
+                "the transaction was included and failed".to_string(),
             ),
             _ => return Ok(None),
         };
@@ -1116,10 +1191,11 @@ impl<'a> Facilitator<'a> {
 
         let (lane, mut next_sequence) = network_state.acquire_lane().await;
         let ScAddress::Account(source) = lane.signer.address() else {
-            return Ok(failure(
+            return Ok(failure_with(
                 network,
                 None,
                 String::new(),
+                ReasonCode::SignerSelectionFailed,
                 "facilitator signer must be an Ed25519 account".to_string(),
             ));
         };
@@ -1162,10 +1238,11 @@ impl<'a> Facilitator<'a> {
             )
             .await?;
         if let Some(error) = simulation.error {
-            return Ok(failure(
+            return Ok(failure_with(
                 network,
                 payer,
                 String::new(),
+                ReasonCode::SimulationFailed,
                 format!("settlement simulation failed: {error}"),
             ));
         }
@@ -1176,10 +1253,11 @@ impl<'a> Facilitator<'a> {
             &params.recipient,
             params.amount,
         ) {
-            return Ok(failure(
+            return Ok(failure_with(
                 network,
                 payer,
                 String::new(),
+                signer_code(&e),
                 format!("settlement effects rejected: {e}"),
             ));
         }
@@ -1270,9 +1348,10 @@ impl<'a> Facilitator<'a> {
                     continue;
                 }
             }
-            return Err(X402Error::SettlementFailed {
-                reason: error.to_string(),
-            });
+            return Err(reject(
+                ReasonCode::TransactionSubmissionFailed,
+                format!("settlement failed: {error}"),
+            ));
         };
 
         // Wait exactly as long as the transaction can still be included (its
@@ -1305,6 +1384,7 @@ impl<'a> Facilitator<'a> {
                 })
             }) {
                 Ok(()) => SettlementResponse {
+                    detail: None,
                     success: true,
                     error_reason: None,
                     payer,
@@ -1312,13 +1392,17 @@ impl<'a> Facilitator<'a> {
                     network: network.to_string(),
                     amount: Some(params.amount.to_string()),
                 },
-                Err(e) => failure(network, payer, hash.to_string(), e.to_string()),
+                Err(e) => failure(network, payer, hash.to_string(), &e),
             },
             // While polling, this variant means the transaction was included
             // in a ledger and failed there.
-            Ok(Err(stellar_rpc_client::Error::TransactionSubmissionFailed(_))) => {
-                failure(network, payer, hash.to_string(), "FAILED".to_string())
-            }
+            Ok(Err(stellar_rpc_client::Error::TransactionSubmissionFailed(_))) => failure_with(
+                network,
+                payer,
+                hash.to_string(),
+                ReasonCode::TransactionFailed,
+                "the transaction was included and failed".to_string(),
+            ),
             Ok(Err(e)) => {
                 return Err(X402Error::SettlementFailed {
                     reason: format!("transaction {hash} is unconfirmed: {e}"),
@@ -1377,6 +1461,7 @@ impl<'a> Facilitator<'a> {
             .await?;
         Ok(match response.status.as_str() {
             "SUCCESS" => SettlementStatus::Settled(SettlementResponse {
+                detail: None,
                 success: true,
                 error_reason: None,
                 payer: None,
@@ -1387,11 +1472,12 @@ impl<'a> Facilitator<'a> {
             "NOT_FOUND" => SettlementStatus::Pending {
                 transaction: hash.to_string(),
             },
-            other => SettlementStatus::Failed(failure(
+            other => SettlementStatus::Failed(failure_with(
                 network,
                 None,
                 hash.to_string(),
-                other.to_string(),
+                ReasonCode::TransactionFailed,
+                format!("transaction status {other}"),
             )),
         })
     }
@@ -1759,13 +1845,16 @@ mod tests {
         .expect("supported network");
 
         match facilitator.validate(&request).await {
-            Err(X402Error::InvalidPaymentPayload { reason }) => {
+            Err(X402Error::Rejected {
+                code: ReasonCode::UnsupportedScheme,
+                reason,
+            }) => {
                 assert!(
                     reason.contains("exact"),
                     "expected the scheme-shape reason, got {reason:?}"
                 );
             }
-            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+            other => panic!("expected an unsupported_scheme rejection, got {other:?}"),
         }
         assert!(
             rpc.methods().is_empty(),
@@ -1796,8 +1885,14 @@ mod tests {
 
         let result = facilitator.validate(&request).await;
         assert!(
-            matches!(result, Err(X402Error::FacilitatorAddressConflict)),
-            "expected FacilitatorAddressConflict, got {result:?}"
+            matches!(
+                result,
+                Err(X402Error::Rejected {
+                    code: ReasonCode::FacilitatorIsPayer,
+                    ..
+                })
+            ),
+            "expected a facilitator_is_payer rejection, got {result:?}"
         );
     }
 
@@ -1938,9 +2033,13 @@ mod tests {
             .await
             .expect("settle never errs");
         assert!(!response.success, "a fee above the ceiling must not settle");
+        assert_eq!(
+            response.error_reason.as_deref(),
+            Some("invalid_exact_stellar_payload_fee_exceeds_maximum")
+        );
         let reason = response
-            .error_reason
-            .expect("a failed settlement must carry a reason");
+            .detail
+            .expect("a failed settlement must keep its detail");
         assert!(
             reason.contains("60100") && reason.contains("50000"),
             "expected the fee and ceiling in the reason, got {reason:?}"
@@ -2010,9 +2109,13 @@ mod tests {
             .await
             .expect("settle never errs");
         assert!(!response.success, "a failed submission must not settle");
+        assert_eq!(
+            response.error_reason.as_deref(),
+            Some("settle_exact_stellar_transaction_submission_failed")
+        );
         let reason = response
-            .error_reason
-            .expect("a failed settlement must carry a reason");
+            .detail
+            .expect("a failed settlement must keep its detail");
         assert!(
             reason.contains("forced sendTransaction failure"),
             "expected the submission error to be carried back, got {reason:?}"
@@ -2348,7 +2451,11 @@ mod tests {
             assert!(!facilitator.verify(&request).await.expect("verify").is_valid);
             let settled = facilitator.settle(&request).await.expect("settle");
             assert!(!settled.success);
-            assert!(settled.error_reason.unwrap().contains("areFeesSponsored"));
+            assert_eq!(
+                settled.error_reason.as_deref(),
+                Some("unsupported_payment_flow")
+            );
+            assert!(settled.detail.unwrap().contains("areFeesSponsored"));
         }
         assert!(fx.rpc.methods().is_empty());
         assert!(
@@ -2414,7 +2521,11 @@ mod tests {
         request.payment_payload.accepted.amount = request.payment_requirements.amount.clone();
         let forged = facilitator.settle(&request).await.expect("settle");
         assert!(!forged.success);
-        assert!(forged.error_reason.unwrap().contains("different payment"));
+        assert_eq!(
+            forged.error_reason.as_deref(),
+            Some("unexpected_settle_error")
+        );
+        assert!(forged.detail.unwrap().contains("different payment"));
     }
 
     /// An on-chain failure costs a fee too, so it must not be resubmitted.
@@ -2427,7 +2538,10 @@ mod tests {
         for _ in 0..2 {
             let response = facilitator.settle(&request).await.expect("settle");
             assert!(!response.success);
-            assert_eq!(response.error_reason.as_deref(), Some("FAILED"));
+            assert_eq!(
+                response.error_reason.as_deref(),
+                Some("settle_exact_stellar_transaction_failed")
+            );
             assert!(!response.transaction.is_empty());
         }
         assert_eq!(fx.rpc.submitted_transactions().len(), 1);
@@ -2536,7 +2650,10 @@ mod tests {
         let from_channel = request_for(&charge_params(&channel.address()), &channel);
         assert!(matches!(
             facilitator.validate(&from_channel).await,
-            Err(X402Error::FacilitatorAddressConflict)
+            Err(X402Error::Rejected {
+                code: ReasonCode::FacilitatorIsPayer,
+                ..
+            })
         ));
     }
 
@@ -2674,22 +2791,24 @@ mod tests {
 
         let verified = facilitator.verify(&request).await.expect("verify");
         assert!(!verified.is_valid);
+        assert_eq!(verified.invalid_reason.as_deref(), Some("invalid_network"));
         assert!(
             verified
-                .invalid_reason
+                .detail
                 .as_deref()
                 .is_some_and(|reason| reason.contains("stellar:bogus")),
-            "verify must report the unsupported network: {verified:?}"
+            "verify must keep the unsupported network in its detail: {verified:?}"
         );
 
         let settled = facilitator.settle(&request).await.expect("settle");
         assert!(!settled.success);
+        assert_eq!(settled.error_reason.as_deref(), Some("invalid_network"));
         assert!(
             settled
-                .error_reason
+                .detail
                 .as_deref()
                 .is_some_and(|reason| reason.contains("stellar:bogus")),
-            "settle must report the unsupported network: {settled:?}"
+            "settle must keep the unsupported network in its detail: {settled:?}"
         );
 
         assert!(testnet_rpc.methods().is_empty());
@@ -2904,7 +3023,8 @@ mod tests {
         // `settle` reports the timeout as a failed settlement, not as `Err`.
         assert!(
             matches!(&result, Ok(response) if !response.success
-                && response.error_reason.as_deref()
+                && response.error_reason.as_deref() == Some("unexpected_settle_error")
+                && response.detail.as_deref()
                     == Some("Stellar RPC call getAccount timed out")),
             "expected RpcTimeout for getAccount, got {result:?}"
         );
@@ -2925,7 +3045,8 @@ mod tests {
         // `settle` reports the timeout as a failed settlement, not as `Err`.
         assert!(
             matches!(&result, Ok(response) if !response.success
-                && response.error_reason.as_deref()
+                && response.error_reason.as_deref() == Some("unexpected_settle_error")
+                && response.detail.as_deref()
                     == Some("Stellar RPC call simulateTransaction timed out")),
             "expected RpcTimeout for settle simulateTransaction, got {result:?}"
         );
@@ -3002,11 +3123,15 @@ mod tests {
         );
         assert!(
             response
-                .error_reason
+                .detail
                 .as_deref()
                 .is_some_and(|r| r.contains("does not show the expected transfer")),
             "got {:?}",
-            response.error_reason
+            response.detail
+        );
+        assert_eq!(
+            response.error_reason.as_deref(),
+            Some("settle_exact_stellar_transaction_failed")
         );
         assert_eq!(
             rpc.submitted_transactions().len(),
@@ -3101,11 +3226,11 @@ mod tests {
 
     fn assert_names_field(err: X402Error, field: &str) {
         match err {
-            X402Error::InvalidPaymentPayload { reason } => assert!(
+            X402Error::Rejected { reason, .. } => assert!(
                 reason.contains(&format!("payload.accepted.{field} ")),
                 "error should name {field}, got: {reason}"
             ),
-            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+            other => panic!("expected a rejection, got {other:?}"),
         }
     }
 
@@ -3182,7 +3307,10 @@ mod tests {
                 ("failed", SettlementStatus::Failed(r)) => {
                     assert!(!r.success);
                     assert_eq!(r.transaction, hash);
-                    assert_eq!(r.error_reason.as_deref(), Some("FAILED"));
+                    assert_eq!(
+                        r.error_reason.as_deref(),
+                        Some("settle_exact_stellar_transaction_failed")
+                    );
                 }
                 ("pending", SettlementStatus::Pending { transaction }) => {
                     assert_eq!(transaction, hash);
