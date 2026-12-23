@@ -244,4 +244,8 @@ async fn main() {
         .await
         .expect("facilitator.settle itself failed");
     println!("{settlement_response:?}");
+    if !settlement_response.success {
+        eprintln!("payment did not settle");
+        std::process::exit(1);
+    }
 }
