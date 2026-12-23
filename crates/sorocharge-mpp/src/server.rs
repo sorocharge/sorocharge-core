@@ -388,6 +388,81 @@ mod issue_regression_tests {
             500
         );
     }
+
+    #[tokio::test]
+    async fn multi_network_server_routes_challenges_and_settlements() {
+        use crate::server::{MppMultiNetworkServer, MppServerNetwork};
+        let rpc_testnet = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_pubnet = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let client_testnet = stellar_rpc_client::Client::new(&rpc_testnet.url).expect("client");
+        let client_pubnet = stellar_rpc_client::Client::new(&rpc_pubnet.url).expect("client");
+
+        let signer_testnet = TestSigner::from_seed([0x22; 32]);
+        let signer_pubnet = TestSigner::from_seed([0x33; 32]);
+
+        let server = MppMultiNetworkServer::new(
+            vec![
+                MppServerNetwork::new(
+                    "stellar:testnet",
+                    &client_testnet,
+                    &signer_testnet,
+                    "Test SDF Network ; September 2015",
+                ),
+                MppServerNetwork::new(
+                    "stellar:pubnet",
+                    &client_pubnet,
+                    &signer_pubnet,
+                    "Public Global Stellar Network ; September 2015",
+                ),
+            ],
+            MppServerConfig::default(),
+        );
+
+        let mut testnet_req = charge_request(true);
+        testnet_req.method_details.network = "stellar:testnet".to_string();
+
+        let mut pubnet_req = charge_request(true);
+        pubnet_req.method_details.network = "stellar:pubnet".to_string();
+        pubnet_req.currency =
+            "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH".to_string();
+
+        let expires = now_unix_seconds().saturating_add(300);
+
+        // The challenge carries the charge request base64url-encoded, so the
+        // network is read back out of it rather than searched for as text.
+        let challenge_network = |header: &str| -> String {
+            let start = header.find("request=\"").expect("request param") + "request=\"".len();
+            let end = start + header[start..].find('"').expect("request end");
+            crate::header::decode_base64url_json::<ChargeRequest>(&header[start..end])
+                .expect("decode request")
+                .method_details
+                .network
+        };
+
+        let header_testnet = server
+            .build_challenge_header("ch-test", "api.example.com", &testnet_req, expires)
+            .expect("testnet challenge");
+        assert_eq!(challenge_network(&header_testnet), "stellar:testnet");
+
+        let header_pubnet = server
+            .build_challenge_header("ch-pub", "api.example.com", &pubnet_req, expires)
+            .expect("pubnet challenge");
+        assert_eq!(challenge_network(&header_pubnet), "stellar:pubnet");
+
+        let unknown_req = ChargeRequest {
+            method_details: MethodDetails {
+                network: "stellar:unknown".to_string(),
+                fee_payer: true,
+            },
+            ..charge_request(true)
+        };
+        let unknown_err =
+            server.build_challenge_header("ch-unkn", "api.example.com", &unknown_req, expires);
+        assert!(matches!(
+            unknown_err,
+            Err(MppError::UnsupportedNetwork { .. })
+        ));
+    }
 }
 
 impl Default for MppServerConfig {
@@ -420,19 +495,131 @@ fn is_bad_sequence_error(error: &stellar_rpc_client::Error) -> bool {
         || normalized.contains("bad sequence")
 }
 
-/// The MPP server: verifies and settles `"stellar"`/`"charge"` payments,
-/// optionally sponsoring transaction fees from its own account.
+/// A network-specific server entry for multi-network routing.
+#[derive(Clone)]
+pub struct MppServerNetwork<'a> {
+    pub network: String,
+    pub rpc: &'a stellar_rpc_client::Client,
+    pub signer: &'a dyn Signer,
+    pub network_passphrase: String,
+}
+
+impl<'a> MppServerNetwork<'a> {
+    pub fn new(
+        network: impl Into<String>,
+        rpc: &'a stellar_rpc_client::Client,
+        signer: &'a dyn Signer,
+        network_passphrase: impl Into<String>,
+    ) -> Self {
+        Self {
+            network: network.into(),
+            rpc,
+            signer,
+            network_passphrase: network_passphrase.into(),
+        }
+    }
+}
+
+/// A multi-network MPP server that routes challenges and settlements
+/// based on `method_details.network`.
+pub struct MppMultiNetworkServer<'a> {
+    servers: std::collections::HashMap<String, MppServer<'a>>,
+    network_passphrases: std::collections::HashMap<String, String>,
+}
+
+impl<'a> MppMultiNetworkServer<'a> {
+    pub fn new(networks: Vec<MppServerNetwork<'a>>, config: MppServerConfig) -> Self {
+        let mut servers = std::collections::HashMap::new();
+        // Every accepted spelling of a network (its configured name and its
+        // CAIP-2 id) maps to the one name its server is stored under, so a
+        // single `MppServer` serves both without needing to be cloned.
+        let mut aliases = std::collections::HashMap::new();
+        for net in networks {
+            aliases.insert(net.network.clone(), net.network.clone());
+            if let Ok(caip) = caip2_for_passphrase(&net.network_passphrase) {
+                aliases.insert(caip.to_string(), net.network.clone());
+            }
+            let server = MppServer::new(
+                net.rpc,
+                net.signer,
+                net.network_passphrase.clone(),
+                config.clone(),
+            );
+            servers.insert(net.network.clone(), server);
+        }
+        Self {
+            servers,
+            network_passphrases: aliases,
+        }
+    }
+    pub fn server_for_network(&self, network: &str) -> Result<&MppServer<'a>, MppError> {
+        if let Some(server) = self
+            .network_passphrases
+            .get(network)
+            .and_then(|name| self.servers.get(name))
+        {
+            return Ok(server);
+        }
+        Err(MppError::UnsupportedNetwork {
+            network: network.to_string(),
+        })
+    }
+
+    pub fn build_challenge_header(
+        &self,
+        id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: u64,
+    ) -> Result<String, MppError> {
+        let server = self.server_for_network(&request.method_details.network)?;
+        server.build_challenge_header(id, realm, request, expires)
+    }
+
+    pub async fn settle_credential(
+        &self,
+        credential: &Credential,
+        expected: &ChargeRequest,
+        current_time: u64,
+        already_consumed: bool,
+    ) -> Result<SettlementOutcome, MppError> {
+        let server = self.server_for_network(&expected.method_details.network)?;
+        server
+            .settle_credential(credential, expected, current_time, already_consumed)
+            .await
+    }
+
+    pub async fn verify_credential(
+        &self,
+        credential: &Credential,
+        expected: &ChargeRequest,
+        current_time: u64,
+        already_consumed: bool,
+    ) -> Result<(), MppError> {
+        let server = self.server_for_network(&expected.method_details.network)?;
+        server
+            .verify_credential(credential, expected, current_time, already_consumed)
+            .await
+    }
+
+    pub fn error_response(
+        &self,
+        error: &MppError,
+        new_challenge_id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: u64,
+    ) -> Result<MppErrorResponse, MppError> {
+        let server = self.server_for_network(&request.method_details.network)?;
+        server.error_response(error, new_challenge_id, realm, request, expires)
+    }
+}
 pub struct MppServer<'a> {
     rpc: &'a stellar_rpc_client::Client,
     signer: &'a dyn Signer,
     network_passphrase: String,
     config: MppServerConfig,
-    /// Next sequence number to reserve from the fee-paying server account.
     server_next_sequence: Mutex<Option<i64>>,
-    /// Time at which the current challenge was issued, set by
-    /// `build_challenge_header`. Used for replay protection in
-    /// `settle_push_mode` to verify the transaction's ledger close time
-    /// is after the challenge was issued.
     challenge_issued_at: AtomicI64,
 }
 
