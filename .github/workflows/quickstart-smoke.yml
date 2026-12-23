@@ -1,0 +1,156 @@
+name: quickstart-smoke
+
+# Runs the three example payment flows end to end against a real Soroban
+# host: a local Stellar network in a stellar/quickstart container. The
+# examples are the only end-to-end proof that the payment flows work, and
+# until this job (#394, re-tracking #49) they were only ever run by hand
+# against testnet. Each flow has to settle, or the job fails:
+#
+#   1. x402 `verify_and_settle`: builds and signs a payment, then verifies
+#      and settles it as a facilitator.
+#   2. x402 `sign_x402_payment` paying `resource_server_x402`.
+#   3. MPP `sign_mpp_charge` paying `resource_server_mpp`.
+#
+# The flows run as separate steps that each run whenever the network came
+# up, so one failing flow does not hide the result of the others.
+#
+# Network passphrase workaround. A local quickstart network normally uses
+# "Standalone Network ; February 2017", which sorocharge-signer rejects:
+# `caip2_for_passphrase` only maps pubnet and testnet, failing closed on
+# anything else, and the examples are written for testnet. Until standalone
+# networks are supported (#379), the container is started with the testnet
+# passphrase. It is still a private, local network with throwaway keys, and
+# nothing reaches the real testnet, but the library and the examples see
+# "stellar:testnet" and unmodified code paths. Drop NETWORK_PASSPHRASE below
+# once #379 lands.
+#
+# Every `uses:` is pinned to a commit SHA, and the quickstart image to a
+# digest, as in ci.yml.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Nightly, after the 03:17 ci run.
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # stellar/quickstart:latest as of 2026-12-17 (multi-arch index digest).
+  # Bump the digest and this date together.
+  QUICKSTART_IMAGE: stellar/quickstart@sha256:f71acf58972277966ca954ae24c8cec4c028b1dd7e0ee2d588d50e099e6ae14c
+  NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+  SOROCHARGE_TESTNET_RPC_URL: http://localhost:8000/rpc
+  FRIENDBOT_URL: http://localhost:8000/friendbot
+  # The native asset's Stellar Asset Contract is the SEP-41 token: every
+  # friendbot-funded account already holds it, so no issuer or trustline
+  # setup is needed. 1000000 stroops is 0.1 XLM.
+  SOROCHARGE_TESTNET_AMOUNT: "1000000"
+
+jobs:
+  examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Start a local Stellar network
+        # Started first, so it comes up while the examples compile.
+        run: |
+          docker run --detach --name stellar --publish 8000:8000 \
+            --env NETWORK_PASSPHRASE="$NETWORK_PASSPHRASE" \
+            "$QUICKSTART_IMAGE" --local --limits testnet
+
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build the MPP examples
+        id: build_mpp
+        run: cargo build --locked -p sorocharge-mpp --examples
+
+      - name: Build the x402 examples
+        id: build_x402
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -p sorocharge-x402 --examples
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install the network setup script's dependencies
+        working-directory: tests/quickstart_smoke
+        run: npm ci
+
+      - name: Wait for the network, fund the accounts, deploy the native asset contract
+        id: network
+        working-directory: tests/quickstart_smoke
+        # Writes the accounts' (masked) seeds and the asset contract address
+        # to $GITHUB_ENV for the steps below.
+        run: node setup.mjs
+
+      - name: "Flow 1: x402 verify and settle"
+        if: ${{ !cancelled() && steps.network.outcome == 'success' && steps.build_x402.outcome == 'success' }}
+        env:
+          SOROCHARGE_TESTNET_PAYER_SECRET_KEY: ${{ env.X402_PAYER_SECRET }}
+          SOROCHARGE_TESTNET_FACILITATOR_SECRET_KEY: ${{ env.X402_FACILITATOR_SECRET }}
+          SOROCHARGE_TESTNET_ASSET_CONTRACT: ${{ env.NATIVE_ASSET_CONTRACT }}
+        # Exits non-zero unless verification passes and settlement succeeds.
+        run: target/debug/examples/verify_and_settle
+
+      - name: "Flow 2: x402 client paying the x402 resource server"
+        if: ${{ !cancelled() && steps.network.outcome == 'success' && steps.build_x402.outcome == 'success' }}
+        env:
+          SOROCHARGE_TESTNET_ASSET_CONTRACT: ${{ env.NATIVE_ASSET_CONTRACT }}
+          SOROCHARGE_RESOURCE_BIND: 127.0.0.1:8402
+          SOROCHARGE_X402_RESOURCE_URL: http://127.0.0.1:8402/resource
+          SOROCHARGE_X402_MAX_AMOUNT: ${{ env.SOROCHARGE_TESTNET_AMOUNT }}
+        run: |
+          SOROCHARGE_TESTNET_FACILITATOR_SECRET_KEY="$X402_FACILITATOR_SECRET" \
+            target/debug/examples/resource_server_x402 > x402-resource-server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          ./scripts/wait_for_http.sh "$SOROCHARGE_X402_RESOURCE_URL" 60
+          # Exits non-zero unless the paid retry is answered with a success.
+          SOROCHARGE_TESTNET_SECRET_KEY="$X402_PAYER_SECRET" \
+            target/debug/examples/sign_x402_payment
+
+      - name: "Flow 3: MPP client paying the MPP resource server"
+        if: ${{ !cancelled() && steps.network.outcome == 'success' && steps.build_mpp.outcome == 'success' }}
+        env:
+          SOROCHARGE_TESTNET_ASSET_CONTRACT: ${{ env.NATIVE_ASSET_CONTRACT }}
+          SOROCHARGE_RESOURCE_BIND: 127.0.0.1:8403
+          SOROCHARGE_MPP_RESOURCE_URL: http://127.0.0.1:8403/resource
+        run: |
+          SOROCHARGE_TESTNET_FACILITATOR_SECRET_KEY="$MPP_SERVER_SECRET" \
+            target/debug/examples/resource_server_mpp > mpp-resource-server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          ./scripts/wait_for_http.sh "$SOROCHARGE_MPP_RESOURCE_URL" 60
+          # Exits non-zero unless the paid retry is answered with a success,
+          # which the server only sends once the payment has settled.
+          SOROCHARGE_TESTNET_SECRET_KEY="$MPP_PAYER_SECRET" \
+            target/debug/examples/sign_mpp_charge
+
+      - name: Show the resource servers' and the network's logs
+        if: ${{ failure() }}
+        run: |
+          for log in x402-resource-server.log mpp-resource-server.log; do
+            if [ -f "$log" ]; then
+              echo "::group::$log"
+              cat "$log"
+              echo "::endgroup::"
+            fi
+          done
+          echo "::group::quickstart (last 200 lines)"
+          docker logs --tail 200 stellar 2>&1 || true
+          echo "::endgroup::"
