@@ -66,9 +66,14 @@ pub fn caip2_for_passphrase(network_passphrase: &str) -> Result<&'static str, So
 ///   Protocol-level responses (`200`, `402`, `5xx`, …) are returned to the
 ///   caller immediately — they are deliberate server responses, not transient
 ///   failures.
-/// - On each retry, waits with exponential backoff (`1s`, `2s`, `4s`, …).
-/// - Every attempt respects the HTTP client's `request_timeout`, so total
-///   wall-clock time is bounded by `timeout * attempts` plus backoff.
+/// - Between retries, waits with exponential backoff. The sleep happens only
+///   after a failed attempt that is *not* the last, so with
+///   [`MAX_RETRY_ATTEMPTS`] = 3 it runs only after attempts 1 and 2: the
+///   delays are `1s` then `2s`, totalling `3s` of backoff. (There is no `4s`
+///   sleep — attempt 3 fails without one.)
+/// - Every attempt respects the HTTP client's `request_timeout`, so the
+///   worst-case total wall-clock time is `timeout * 3 + 3s`: three request
+///   timeouts plus the `1s` and `2s` inter-attempt sleeps.
 /// - On success, returns the successful response immediately.
 /// - On final failure, returns the last error, produced by `map_error`.
 ///
@@ -100,7 +105,9 @@ where
             Err(e) => {
                 last_error = map_error(format!("request attempt {attempt} failed: {e}"));
                 if attempt < MAX_RETRY_ATTEMPTS {
-                    // Exponential backoff: 1s, 2s, 4s, …
+                    // Exponential backoff: 1s after attempt 1, 2s after
+                    // attempt 2. The final attempt never sleeps, so there is
+                    // no 4s step.
                     let backoff =
                         Duration::from_secs(2u64.saturating_pow(attempt.saturating_sub(1)));
                     tokio::time::sleep(backoff).await;
@@ -175,6 +182,34 @@ mod tests {
             assert!(
                 matches!(result, Err(TestError { ref reason }) if reason.contains("request attempt 3")),
                 "expected all {MAX_RETRY_ATTEMPTS} attempts to be reported, got {result:?}"
+            );
+        }
+
+        /// With tokio's clock paused, the only time `retry_get` spends is its
+        /// own backoff plus each attempt's bounded request timeout.
+        /// `start_paused` auto-advances the clock across every timer, so the
+        /// backoff sleeps — 1s after attempt 1 and 2s after attempt 2, never
+        /// after the final attempt — contribute exactly 3s, and the three
+        /// 10ms request timeouts contribute at most a further 30ms. The
+        /// assertion brackets the total in `[3s, 4s)`: the lower bound proves
+        /// both inter-attempt sleeps ran, and the upper bound proves there is
+        /// no third (4s) sleep — the exact "1s, 2s, no 4s" correction this
+        /// change documents. (A spurious 4s sleep would push the total past
+        /// 4s; the per-attempt timeout can never make up that gap.)
+        #[tokio::test(start_paused = true)]
+        async fn backoff_sleeps_total_three_seconds() {
+            let (http, url) = refused_client().await;
+            let start = tokio::time::Instant::now();
+            let result = retry_get(&http, url, |reason| TestError { reason }).await;
+            assert!(
+                result.is_err(),
+                "connection refused should exhaust all retries, got {result:?}"
+            );
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+                "backoff should total 1s + 2s = 3s (plus only the bounded per-attempt \
+                 timeouts, well under 1s) and must not include a third 4s sleep; got {elapsed:?}"
             );
         }
 

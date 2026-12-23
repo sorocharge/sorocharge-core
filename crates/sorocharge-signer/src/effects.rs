@@ -112,9 +112,12 @@ fn asset_issuer_from_topics(topics: &VecM<ScVal>) -> Option<Address> {
 /// - [`SorochargeError::SimulationEventsMalformed`] if an event does not
 ///   decode, or a balance event lacks the expected topics or data.
 /// - [`SorochargeError::UnexpectedBalanceChange`] for any extra or
-///   out-of-place balance movement, **or** if `asset_contract` is not a
-///   `ScAddress::Contract` — only contract addresses can emit asset events;
-///   an account address (`G...`) is rejected immediately with this error.
+///   out-of-place balance movement.
+/// - [`SorochargeError::InvalidAddress`] if `asset_contract` is not a
+///   `ScAddress::Contract`. Only contract addresses can emit asset events,
+///   so an account address (`G...`) here is a caller input error — not
+///   something observed about the simulation's balance changes — and is
+///   rejected immediately before any event is inspected.
 /// - [`SorochargeError::ExpectedTransferMissing`] if the expected transfer
 ///   does not appear.
 pub fn verify_transfer_effects(
@@ -125,8 +128,11 @@ pub fn verify_transfer_effects(
     amount: i128,
 ) -> Result<(), SorochargeError> {
     let ScAddress::Contract(ContractId(asset_hash)) = asset_contract else {
-        return Err(SorochargeError::UnexpectedBalanceChange {
-            reason: "asset address is not a contract".to_string(),
+        // A non-contract asset address is a caller input error, not a fact
+        // about the simulation's balance changes, so it is reported as
+        // InvalidAddress rather than UnexpectedBalanceChange.
+        return Err(SorochargeError::InvalidAddress {
+            strkey: asset_contract.to_string(),
         });
     };
 
@@ -420,10 +426,11 @@ mod tests {
         assert_eq!(result, Err(SorochargeError::ExpectedTransferMissing));
     }
 
-    /// Pins the documented fold-in on `UnexpectedBalanceChange`: an
-    /// `asset_contract` that is an account (`G...`), not a contract, can
+    /// An `asset_contract` that is an account (`G...`), not a contract, can
     /// never emit the expected payment, so the check fails closed before
-    /// reading any event — even on an otherwise valid simulation.
+    /// reading any event — even on an otherwise valid simulation. It is a
+    /// caller input error, so it reports `InvalidAddress` carrying the
+    /// offending strkey, not `UnexpectedBalanceChange`.
     #[test]
     fn rejects_an_asset_address_that_is_not_a_contract() {
         let f = load();
@@ -437,8 +444,8 @@ mod tests {
         );
         assert_eq!(
             result,
-            Err(SorochargeError::UnexpectedBalanceChange {
-                reason: "asset address is not a contract".to_string(),
+            Err(SorochargeError::InvalidAddress {
+                strkey: someone_else().to_string(),
             })
         );
     }
@@ -537,9 +544,8 @@ mod tests {
     }
 
     /// Passes an account address (`G...`) as `asset_contract`. The function
-    /// immediately returns `UnexpectedBalanceChange` before inspecting any
-    /// events — a path not covered by the fixture-based tests above, and not
-    /// previously documented in `# Errors`.
+    /// immediately returns `InvalidAddress` before inspecting any events — a
+    /// caller input error, reported as such rather than as a balance change.
     #[test]
     fn rejects_a_non_contract_asset_address() {
         let f = load();
@@ -556,8 +562,8 @@ mod tests {
             amount,
         );
         assert!(
-            matches!(result, Err(SorochargeError::UnexpectedBalanceChange { .. })),
-            "a non-contract asset address should return UnexpectedBalanceChange"
+            matches!(result, Err(SorochargeError::InvalidAddress { .. })),
+            "a non-contract asset address should return InvalidAddress"
         );
     }
 

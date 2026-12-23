@@ -305,11 +305,12 @@ pub fn verify_entry(
     if authorizing_address != expected.payer || transfer.from != expected.payer {
         return Err(SorochargeError::PayerMismatch);
     }
-    // A non-positive amount is semantically invalid for a SEP-41 transfer
-    // whichever side it appears on, so it is reported distinctly — and
-    // before the equality check below, which would otherwise mask it with
-    // AmountMismatch whenever only one side is non-positive.
-    if transfer.amount <= 0 || expected.amount <= 0 {
+    // A non-positive transfer amount is semantically invalid for a SEP-41
+    // transfer, so it is reported distinctly — and before the equality check
+    // below, which would otherwise mask it with AmountMismatch. Only
+    // `transfer.amount` is checked here: `expected.amount` was already proven
+    // positive at the top of this function, so re-checking it is dead.
+    if transfer.amount <= 0 {
         return Err(SorochargeError::AmountNonPositive);
     }
     if transfer.amount != expected.amount {

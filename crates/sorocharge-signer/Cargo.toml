@@ -30,6 +30,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"], op
 [dev-dependencies]
 serde_json = { workspace = true }
 stellar-rpc-client = { workspace = true }
+# test-util provides tokio's paused clock (start_paused / time::advance),
+# used by the retry_get backoff test to assert total sleep without waiting
+# in real time. Dev-only: it never reaches the shipped library build.
+tokio = { workspace = true, features = ["test-util", "macros", "time"] }
 
 [[example]]
 name = "check_live_event_shape"
