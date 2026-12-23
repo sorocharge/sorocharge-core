@@ -51,9 +51,12 @@ use sorocharge_mpp::{
 use sorocharge_signer::{Ed25519Signer, Signer};
 
 const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-const REALM: &str = "localhost:8403";
 
 struct AppState {
+    /// The address clients reach this server at. A client only accepts a
+    /// challenge whose realm names the host it requested, so the realm is
+    /// the bind address rather than a fixed name.
+    realm: String,
     rpc: stellar_rpc_client::Client,
     signer: Ed25519Signer,
     charge: ChargeRequest,
@@ -98,7 +101,7 @@ fn issue_challenge(state: &AppState) -> Response {
         NETWORK_PASSPHRASE.to_string(),
         MppServerConfig::default(),
     );
-    let header = match server.build_challenge_header(&id, REALM, &state.charge, expires) {
+    let header = match server.build_challenge_header(&id, &state.realm, &state.charge, expires) {
         Ok(h) => h,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -132,7 +135,8 @@ fn payment_error_response(
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
         .saturating_add(300);
-    let response = match server.error_response(error, &challenge_id, REALM, request, expires) {
+    let response = match server.error_response(error, &challenge_id, &state.realm, request, expires)
+    {
         Ok(response) => response,
         Err(error) => {
             return (
@@ -328,6 +332,7 @@ async fn main() {
     };
 
     let state = Arc::new(AppState {
+        realm: bind.clone(),
         rpc: stellar_rpc_client::Client::new(&rpc_url).expect("invalid RPC URL"),
         signer,
         charge,
