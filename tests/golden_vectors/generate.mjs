@@ -9,7 +9,7 @@
 // run, which is what lets CI regenerate the fixtures and diff them against
 // what's committed.
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,6 +55,18 @@ const maxAmount = (1n << 127n) - 1n; // i128::MAX
 const validUntilLedger = 123456;
 const nonce = 42n; // fixed for reproducibility; a real client uses a random nonce
 const networkPassphrase = Networks.TESTNET;
+// Recorded in every fixture, and checked against package.json's pin by the
+// Rust test suite. Read from the installed package so a dependency bump
+// cannot leave a stale version behind.
+const sdkVersion = JSON.parse(
+  readFileSync(
+    new URL(
+      "./node_modules/@stellar/stellar-sdk/package.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+).version;
 
 function buildTransferInvocation(
   amount,
@@ -268,7 +280,7 @@ function writeFixture(
   const { amount: fixtureAmount = amount, ...rest } = extra;
   const fixture = {
     description: `${name}: a SorobanAuthorizationEntry for a SEP-41 transfer`,
-    sdk_version: "17.4.0",
+    sdk_version: sdkVersion,
     asset_contract: assetContract,
     payer,
     recipient,

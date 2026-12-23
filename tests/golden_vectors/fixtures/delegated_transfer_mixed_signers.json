@@ -1,6 +1,6 @@
 {
   "description": "delegated_transfer_mixed_signers: two account and two contract delegate signers, interleaved and listed out of order, exercising the XDR-address-byte sort across ScAddress kinds (every account sorts before every contract, the opposite of a strkey string sort)",
-  "sdk_version": "17.4.0",
+  "sdk_version": "17.5.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
   "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",

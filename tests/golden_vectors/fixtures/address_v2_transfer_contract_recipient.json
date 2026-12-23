@@ -1,6 +1,6 @@
 {
   "description": "address_v2_transfer_contract_recipient: CAP-71 AddressV2 credentials paying a C... contract address",
-  "sdk_version": "17.4.0",
+  "sdk_version": "17.5.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
   "recipient": "CARCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEVQO",

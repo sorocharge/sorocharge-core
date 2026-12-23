@@ -1,6 +1,6 @@
 {
   "description": "x402_payment_transaction_envelope: the client-side x402 payment TransactionEnvelope for a signed legacy-credential transfer — all-zeros placeholder source, fee 0, seqNum 0, no preconditions/memo, one invokeHostFunction operation",
-  "sdk_version": "17.4.0",
+  "sdk_version": "17.5.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
   "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",
