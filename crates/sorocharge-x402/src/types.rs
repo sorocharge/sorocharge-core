@@ -487,7 +487,7 @@ pub struct PaymentPayload {
 /// );
 /// assert_eq!(settlement.amount.as_deref(), Some("10000000"));
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SettlementResponse {
     pub success: bool,
@@ -500,6 +500,21 @@ pub struct SettlementResponse {
     pub network: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<String>,
+}
+
+/// Where a settlement stands when its transaction hash is looked up, so a
+/// caller holding a hash from [`crate::X402Error::SettlementUnknown`] can
+/// reconcile it instead of guessing between "failed" and "paid".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SettlementStatus {
+    /// The network has not included the transaction yet. It may still land
+    /// or expire; ask again later.
+    Pending { transaction: String },
+    /// Included in a ledger and successful.
+    Settled(SettlementResponse),
+    /// Included in a ledger and failed there, or rejected.
+    Failed(SettlementResponse),
 }
 
 /// The JSON body a facilitator's `/verify` returns.

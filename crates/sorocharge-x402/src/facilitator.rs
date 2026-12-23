@@ -36,8 +36,8 @@ use crate::tx::{
     sign_transaction, TransferArgs,
 };
 use crate::types::{
-    SettleRequest, SettlementResponse, SupportedKind, SupportedResponse, VerifyRequest,
-    VerifyResponse,
+    SettleRequest, SettlementResponse, SettlementStatus, SupportedKind, SupportedResponse,
+    VerifyRequest, VerifyResponse,
 };
 
 /// Fallback average Stellar ledger close time, used to convert
@@ -1061,6 +1061,7 @@ impl<'a> Facilitator<'a> {
                          submitted and can still settle on-chain",
                         self.config.rpc_timeout
                     ),
+                    transaction: Some(transaction),
                 });
             }
         };
@@ -1242,6 +1243,7 @@ impl<'a> Facilitator<'a> {
                              submitted and can still settle on-chain",
                             self.config.rpc_timeout
                         ),
+                        transaction: Some(hash.to_string()),
                     });
                 }
             };
@@ -1316,6 +1318,7 @@ impl<'a> Facilitator<'a> {
                         "polling transaction {hash} timed out after {settle_timeout:?}; it was \
                          submitted, and its validity window has now closed"
                     ),
+                    transaction: Some(hash.to_string()),
                 });
             }
         };
@@ -1327,6 +1330,58 @@ impl<'a> Facilitator<'a> {
             .store
             .update(key, SettlementState::Settled(outcome.clone()));
         Ok(outcome)
+    }
+
+    /// Looks up how a settlement ended from its transaction `hash` (the one
+    /// carried by [`X402Error::SettlementUnknown`]), without submitting
+    /// anything.
+    ///
+    /// A `settle` call that times out after broadcasting may still land, so
+    /// "failed" would be wrong and a retry could double-charge the payer. The
+    /// caller keeps the hash and asks here until the answer is final: `Pending`
+    /// means the network has not included the transaction yet, `Settled` that
+    /// it succeeded, `Failed` that it was included and failed.
+    ///
+    /// # Errors
+    ///
+    /// [`X402Error::UnsupportedNetwork`] for a network this facilitator does
+    /// not serve, [`X402Error::InvalidPaymentPayload`] for a malformed hash,
+    /// and [`X402Error::RpcFailed`] / [`X402Error::RpcTimeout`] when the
+    /// lookup itself fails (the settlement's own state is then still unknown).
+    pub async fn settlement_status(
+        &self,
+        network: &str,
+        transaction_hash: &str,
+    ) -> Result<SettlementStatus, X402Error> {
+        let network_state = self.network_for(network)?;
+        let hash: Hash =
+            transaction_hash
+                .parse()
+                .map_err(|_| X402Error::InvalidPaymentPayload {
+                    reason: format!("invalid transaction hash {transaction_hash:?}"),
+                })?;
+        let response = self
+            .bounded_rpc("getTransaction", network_state.rpc.get_transaction(&hash))
+            .await?;
+        Ok(match response.status.as_str() {
+            "SUCCESS" => SettlementStatus::Settled(SettlementResponse {
+                success: true,
+                error_reason: None,
+                payer: None,
+                transaction: hash.to_string(),
+                network: network.to_string(),
+                amount: None,
+            }),
+            "NOT_FOUND" => SettlementStatus::Pending {
+                transaction: hash.to_string(),
+            },
+            other => SettlementStatus::Failed(failure(
+                network,
+                None,
+                hash.to_string(),
+                other.to_string(),
+            )),
+        })
     }
 
     /// `GET /supported`: advertises `exact` on every Stellar network this
@@ -2874,10 +2929,17 @@ mod tests {
         .expect("supported network");
         let result = bounded_call(facilitator.settle(&request)).await;
         match result {
-            Err(X402Error::SettlementUnknown { reason }) => {
+            Err(X402Error::SettlementUnknown {
+                reason,
+                transaction,
+            }) => {
                 assert!(
                     reason.contains("may have been submitted"),
                     "the pending-settlement wording must be carried, got {reason:?}"
+                );
+                assert!(
+                    transaction.is_some_and(|hash| hash.len() == 64),
+                    "a timed-out send must carry the hash it may have broadcast"
                 );
             }
             other => panic!("expected SettlementUnknown for sendTransaction, got {other:?}"),
@@ -3069,5 +3131,106 @@ mod tests {
         })
         .await;
         assert_names_field(err, "maxTimeoutSeconds");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settlement_status_reports_confirmed_failed_and_pending() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let hash = "abababababababababababababababababababababababababababababababab";
+
+        for (status, expect) in [
+            ("SUCCESS", "settled"),
+            ("FAILED", "failed"),
+            ("NOT_FOUND", "pending"),
+        ] {
+            let rpc =
+                MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+            rpc.set_transaction_status(status);
+            let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+            let facilitator = Facilitator::new(
+                &rpc_client,
+                &facilitator_signer,
+                NETWORK.to_string(),
+                FacilitatorConfig::default(),
+            )
+            .expect("supported network");
+            let result = facilitator
+                .settlement_status("stellar:testnet", hash)
+                .await
+                .expect("status lookup");
+            match (expect, result) {
+                ("settled", SettlementStatus::Settled(r)) => {
+                    assert!(r.success);
+                    assert_eq!(r.transaction, hash);
+                }
+                ("failed", SettlementStatus::Failed(r)) => {
+                    assert!(!r.success);
+                    assert_eq!(r.transaction, hash);
+                    assert_eq!(r.error_reason.as_deref(), Some("FAILED"));
+                }
+                ("pending", SettlementStatus::Pending { transaction }) => {
+                    assert_eq!(transaction, hash);
+                }
+                (expected, other) => panic!("expected {expected}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settlement_status_rejects_unknown_network_and_malformed_hash() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        )
+        .expect("supported network");
+        let unknown = facilitator
+            .settlement_status("stellar:pubnet", &"ab".repeat(32))
+            .await;
+        assert!(matches!(unknown, Err(X402Error::UnsupportedNetwork { .. })));
+        let malformed = facilitator
+            .settlement_status("stellar:testnet", "not-a-hash")
+            .await;
+        assert!(matches!(
+            malformed,
+            Err(X402Error::InvalidPaymentPayload { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_polling_timeout_is_pending_with_the_transaction_hash() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        rpc.hang_method("getTransaction");
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            // Polling is bounded by the settlement window, not rpc_timeout.
+            FacilitatorConfig {
+                settle_timeout_seconds: 1,
+                ..short_rpc_timeout_config()
+            },
+        )
+        .expect("supported network");
+        let result = bounded_call(facilitator.settle(&request)).await;
+        match result {
+            Err(X402Error::SettlementUnknown { transaction, .. }) => {
+                assert!(transaction.is_some_and(|hash| hash.len() == 64));
+            }
+            other => panic!("expected SettlementUnknown carrying a hash, got {other:?}"),
+        }
     }
 }
