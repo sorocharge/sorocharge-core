@@ -19,6 +19,12 @@ pub enum SorochargeError {
     /// `Delegated` named the same address as a delegate signer more than
     /// once, which CAP-71-01 forbids (the host rejects the entry).
     DuplicateDelegateSigner,
+    /// `Delegated` listed `ChargeParams::payer` as one of its own delegate
+    /// signers. The payer is the top-level address of the credential; it
+    /// cannot also appear as a delegate, because the host's `__check_auth`
+    /// implementation would then try to satisfy the same address twice,
+    /// which CAP-71-01 forbids.
+    PayerAsDelegate,
     /// The entry's `valid_until_ledger` has already passed `current_ledger`.
     ExpiredEntry {
         valid_until_ledger: u32,
@@ -199,6 +205,9 @@ impl fmt::Display for SorochargeError {
             }
             Self::DuplicateDelegateSigner => {
                 write!(f, "delegated credential lists the same signer address more than once")
+            }
+            Self::PayerAsDelegate => {
+                write!(f, "delegated credential lists the payer as its own delegate signer")
             }
             Self::ExpiredEntry {
                 valid_until_ledger,
