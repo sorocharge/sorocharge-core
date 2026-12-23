@@ -14,7 +14,7 @@
     "@stellar/stellar-sdk": "17.4.0",
     "@x402/core": "2.35.0",
     "@x402/stellar": "2.35.0",
-    "eslint": "10.15.0",
+    "eslint": "10.17.0",
     "mppx": "0.6.31",
     "prettier": "3.10.1"
   }
