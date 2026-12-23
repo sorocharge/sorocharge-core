@@ -1077,6 +1077,8 @@ impl<'a> MppServer<'a> {
     /// [`MppError::VerificationFailed`]. A submitted transaction that remains
     /// unconfirmed within `rpc_timeout` returns
     /// [`SettlementOutcome::Pending`] instead of being reported as failed.
+    /// A sponsored settlement whose simulation-derived fee exceeds the
+    /// configured ceiling is reported as [`MppError::FeeExceedsCeiling`].
     pub async fn settle_credential(
         &self,
         credential: &Credential,
@@ -1653,11 +1655,9 @@ impl<'a> MppServer<'a> {
                 // transaction with a spuriously high fee.
                 .saturating_add(self.config.inclusion_buffer_stroops);
             if fee > self.config.max_transaction_fee_stroops {
-                return Err(MppError::VerificationFailed {
-                    reason: format!(
-                        "settlement fee {fee} stroops exceeds ceiling {} stroops",
-                        self.config.max_transaction_fee_stroops
-                    ),
+                return Err(MppError::FeeExceedsCeiling {
+                    fee_stroops: fee,
+                    ceiling_stroops: self.config.max_transaction_fee_stroops,
                 });
             }
             let soroban_data = stellar_xdr::SorobanTransactionData::from_xdr_base64(

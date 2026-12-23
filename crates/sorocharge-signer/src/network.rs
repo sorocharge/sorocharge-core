@@ -61,14 +61,14 @@ pub fn caip2_for_passphrase(network_passphrase: &str) -> Result<&'static str, So
 /// retry/backoff semantics themselves live here and cannot drift between the
 /// two adapters.
 ///
-/// - Retries up to [`MAX_RETRY_ATTEMPTS`] times.
+/// - Retries up to `MAX_RETRY_ATTEMPTS` times.
 /// - Only connection-level failures (the `Err` arm of `send()`) are retried.
 ///   Protocol-level responses (`200`, `402`, `5xx`, …) are returned to the
 ///   caller immediately — they are deliberate server responses, not transient
 ///   failures.
 /// - Between retries, waits with exponential backoff. The sleep happens only
 ///   after a failed attempt that is *not* the last, so with
-///   [`MAX_RETRY_ATTEMPTS`] = 3 it runs only after attempts 1 and 2: the
+///   `MAX_RETRY_ATTEMPTS` = 3 it runs only after attempts 1 and 2: the
 ///   delays are `1s` then `2s`, totalling `3s` of backoff. (There is no `4s`
 ///   sleep — attempt 3 fails without one.)
 /// - Every attempt respects the HTTP client's `request_timeout`, so the

@@ -133,9 +133,13 @@ pub enum MppError {
     /// whether the current timestamp has passed the challenge's `expires` field.
     /// No mismatch found.
     ChallengeExpired,
-    /// The simulated transaction fee (plus inclusion buffer) exceeds the
-    /// client's configured ceiling.  The payer should not sign this
-    /// credential; the resource server may be buggy or malicious.
+    /// The simulated transaction fee (plus inclusion buffer) exceeds a
+    /// configured ceiling.
+    ///
+    /// Returned by `MppClient` when the fee exceeds the payer's ceiling (the
+    /// payer should not sign; the resource server may be buggy or malicious),
+    /// and by `settle_pull_mode` in `server.rs` when a sponsored settlement's
+    /// fee exceeds `MppServerConfig::max_transaction_fee_stroops`.
     FeeExceedsCeiling {
         fee_stroops: i64,
         ceiling_stroops: i64,
@@ -309,13 +313,12 @@ pub enum MppError {
     ChallengeExpiresMismatch,
     /// A verification check failed: structural or signature validation of the
     /// credential, transfer parameters (recipient, amount, asset), time bounds,
-    /// simulation effects, or server fee ceiling constraints.
+    /// or simulation effects.
     ///
     /// Call sites span `client.rs` and `server.rs`. All sites check conformance
-    /// with the MPP specification or simulation outcomes, except for one
-    /// deliberate fold-in: in sponsored pull mode, `server.rs` returns this
-    /// variant if the simulated fee exceeds the server's configured
-    /// `max_transaction_fee_stroops` ceiling, as no separate error variant exists.
+    /// with the MPP specification or simulation outcomes. Fee ceiling exceeded
+    /// in sponsored pull mode is reported as
+    /// [`FeeExceedsCeiling`](Self::FeeExceedsCeiling), not this variant.
     /// Audited for issue #307.
     VerificationFailed { reason: String },
     /// Verification succeeded but the final on-chain transaction status

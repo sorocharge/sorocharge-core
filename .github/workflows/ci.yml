@@ -43,6 +43,9 @@ jobs:
       - name: test
         run: cargo test --workspace
 
+      - name: Check rustdoc
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps
+
   wasm:
     # Proves the shared signing engine (sorocharge-signer) builds for a
     # non-native target with no HTTP stack. Its default feature set is
