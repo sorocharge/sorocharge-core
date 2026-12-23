@@ -8,7 +8,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use stellar_xdr::{Limits, WriteXdr};
 
 use sorocharge_signer::{
-    build_charge_entry, retry_get, sign_entry, ChargeParams, CredentialKind, Signer, SpendingPolicy,
+    build_charge_entry, retry_get, sign_entry, ChargeParams, CredentialKind, LedgerCloseEstimate,
+    LedgerCloseEstimator, Signer, SpendingPolicy,
 };
 
 use crate::error::X402Error;
@@ -163,10 +164,10 @@ fn parse_payment_response(
 /// purely about error reporting.
 const MAX_CAPTURED_BODY_LEN: usize = 2048;
 
-/// The default estimate of a Stellar ledger's close time, used to convert
-/// `maxTimeoutSeconds` into a ledger count when the live network estimate
-/// isn't available. Matches the spec's own fallback.
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
+/// Deadline for the `getLedgers` call that measures the ledger close time
+/// `maxTimeoutSeconds` is converted with. Past it, the spec's 5 s fallback
+/// is used rather than holding up the payment.
+const LEDGER_CLOSE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Safety margin: the x402 client halves the spec's maxTimeoutSeconds
 /// allowance, matching the MPP client's approach. If ledgers close
 /// slower than the 5s default, a full-allowance expiry can fail the
@@ -264,6 +265,9 @@ pub struct X402Client {
 rpc: Option<stellar_rpc_client::Client>,
     credential_kind: CredentialKind,
     policy: SpendingPolicy,
+    /// Measures the network's ledger close time through `rpc`, so
+    /// `maxTimeoutSeconds` becomes the right number of ledgers.
+    ledger_close: LedgerCloseEstimator,
 }
 
 impl X402Client {
@@ -303,6 +307,7 @@ Ok(Self {
             // Refuse every payment until the caller chooses a policy: see
             // "Spending policy" on `X402Client`.
             policy: SpendingPolicy::deny_all(),
+            ledger_close: LedgerCloseEstimator::new(),
         })
             credential_kind:
     }
@@ -511,9 +516,12 @@ Ok(Self {
     ) -> Result<reqwest::Response, X402Error> {
         let mut params =
             self.params_from_requirements(requirements, network_passphrase, signer.address())?;
-        let ledger_timeout = requirements
-            .max_timeout_seconds
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
+        // Half the allowance, in ledgers at the measured close time: see
+        // `X402Client::ledger_close_estimate`.
+        let ledger_timeout = self
+            .ledger_close_estimate(current_ledger)
+            .await
+            .ledgers_within(requirements.max_timeout_seconds)
             .div_ceil(2);
         params.valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
@@ -622,6 +630,24 @@ Ok(Self {
             url: url.into(),
             headers: HeaderMap::new(),
             body: None,
+        }
+    }
+
+    /// The ledger close time `maxTimeoutSeconds` is converted into ledgers
+    /// with: measured through the configured RPC (cached; see
+    /// [`LedgerCloseEstimator`]), or the spec's 5 s when no RPC is
+    /// configured or the measurement fails. The facilitator re-derives its
+    /// bound from its own measurement, so the payer still keeps only half
+    /// the allowance: the two are taken at different moments, and a shorter
+    /// authorization is also less exposed.
+    async fn ledger_close_estimate(&self, current_ledger: u32) -> LedgerCloseEstimate {
+        match &self.rpc {
+            Some(rpc) => {
+                self.ledger_close
+                    .estimate(rpc, current_ledger, LEDGER_CLOSE_RPC_TIMEOUT)
+                    .await
+            }
+            None => LedgerCloseEstimate::FALLBACK,
         }
     }
 
@@ -745,9 +771,12 @@ Ok(Self {
             signer.address(),
         )?;
 
-        let ledger_timeout = requirements
-            .max_timeout_seconds
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
+        // Half the allowance, in ledgers at the measured close time: see
+        // `X402Client::ledger_close_estimate`.
+        let ledger_timeout = self
+            .ledger_close_estimate(current_ledger)
+            .await
+            .ledgers_within(requirements.max_timeout_seconds)
             .div_ceil(2);
         params.valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));

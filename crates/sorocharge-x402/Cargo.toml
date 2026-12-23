@@ -10,7 +10,7 @@ keywords = ["x402", "stellar", "soroban", "payments", "http"]
 categories = ["web-programming", "network-programming", "finance", "authentication"]
 
 [dependencies]
-sorocharge-signer = { version = "0.2.0", path = "../sorocharge-signer", features = ["http"] }
+sorocharge-signer = { version = "0.2.0", path = "../sorocharge-signer", features = ["http", "rpc"] }
 stellar-xdr = { workspace = true }
 stellar-rpc-client = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
