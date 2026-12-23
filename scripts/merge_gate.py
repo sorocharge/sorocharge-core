@@ -273,9 +273,7 @@ def pull_requests_for_event() -> list[dict]:
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
         event = json.load(fh)
     numbers: list[int] = []
-    if event_name == "pull_request_target":
-        numbers = [event["pull_request"]["number"]]
-    elif event_name == "issue_comment":
+    if event_name == "issue_comment":
         if not (event.get("issue") or {}).get("pull_request"):
             return []
         body = (event.get("comment") or {}).get("body") or ""
