@@ -172,6 +172,25 @@ async fn parse_success_response(response: reqwest::Response) -> Result<MppRespon
     }
 }
 
+/// Whether a challenge's `realm` names the host of `url`: as a bare host
+/// (`api.example.com`, optionally with `:port` or a path) or as a URL whose
+/// host it is. Hosts compare without regard to case; ports are ignored.
+fn realm_names_host(realm: &str, url: &str) -> bool {
+    let Some(request_host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    let realm_host = match reqwest::Url::parse(realm) {
+        Ok(parsed) if parsed.has_host() => parsed.host_str().map(str::to_ascii_lowercase),
+        _ => reqwest::Url::parse(&format!("http://{realm}"))
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
+    };
+    realm_host.is_some_and(|host| host == request_host)
+}
+
 /// The MPP payer client. Owns a Stellar RPC client because, unlike x402,
 /// the unsponsored flow needs the payer's own account sequence number and a
 /// fee/resource-data simulation before it can build a fully-signed
@@ -182,6 +201,9 @@ pub struct MppClient<'a> {
     rpc: &'a stellar_rpc_client::Client,
     config: MppClientConfig,
     rpc_timeout: std::time::Duration,
+    /// Realms accepted whatever host the request went to (issue #480).
+    /// Empty by default: a challenge's realm must name the requested host.
+    allowed_realms: std::collections::HashSet<String>,
 }
 
 impl<'a> MppClient<'a> {
@@ -236,6 +258,7 @@ impl<'a> MppClient<'a> {
             rpc,
             config,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            allowed_realms: std::collections::HashSet::new(),
         })
     }
 
@@ -246,6 +269,23 @@ impl<'a> MppClient<'a> {
     #[must_use]
     pub fn with_rpc_timeout(mut self, rpc_timeout: std::time::Duration) -> Self {
         self.rpc_timeout = rpc_timeout;
+        self
+    }
+
+    /// Accepts challenges whose `realm` is one of `realms`, even when it does
+    /// not name the host the request went to.
+    ///
+    /// By default a challenge is refused unless its realm names the requested
+    /// host, either as a bare host (`api.example.com`, optionally with a
+    /// port) or as a URL whose host it is (issue #480). Use this when a
+    /// trusted payment host answers for resources on another host. Each
+    /// entry is compared exactly against the challenge's realm.
+    #[must_use]
+    pub fn with_allowed_realms(
+        mut self,
+        realms: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_realms = realms.into_iter().map(Into::into).collect();
         self
     }
 
@@ -322,7 +362,7 @@ impl<'a> MppClient<'a> {
     /// #         .encode(serde_json::to_vec(&charge)?);
     /// #     let expires = "2099-01-01T00:00:00Z";
     /// #     let challenge = format!(
-    /// #         "Payment id=\"example\", realm=\"api.example.com\", method=\"stellar\", \
+    /// #         "Payment id=\"example\", realm=\"127.0.0.1\", method=\"stellar\", \
     /// #          intent=\"charge\", request=\"{request}\", expires=\"{expires}\""
     /// #     );
     /// #
@@ -505,6 +545,13 @@ impl<'a> MppClient<'a> {
                 reason: "missing \"realm\"".to_string(),
             })?
             .clone();
+        // A challenge may only ask for payment on behalf of the host that
+        // was asked (issue #480), so a server cannot claim another realm.
+        if !self.allowed_realms.contains(&realm) && !realm_names_host(&realm, url) {
+            return Err(MppError::InvalidChallenge {
+                reason: format!("realm \"{realm}\" does not name the host of \"{url}\""),
+            });
+        }
         let method = params
             .get("method")
             .ok_or_else(|| MppError::InvalidChallenge {
@@ -938,7 +985,7 @@ mod tests {
         let request_b64 =
             crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
         let challenge = HeaderValue::from_str(&format!(
-            "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+            "Payment id=\"test\", realm=\"127.0.0.1\", method=\"stellar\", \
              intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", digest=\"{EXPECTED_DIGEST}\"",
             expires_in(300)
         ))
@@ -1017,7 +1064,7 @@ mod tests {
         let request_b64 =
             crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
         let challenge = HeaderValue::from_str(&format!(
-            "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+            "Payment id=\"test\", realm=\"127.0.0.1\", method=\"stellar\", \
              intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", \
              digest=\"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:\"",
             expires_in(300)
@@ -1118,7 +1165,7 @@ mod tests {
             let request_b64 =
                 crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
             let challenge = HeaderValue::from_str(&format!(
-                "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+                "Payment id=\"test\", realm=\"127.0.0.1\", method=\"stellar\", \
                  intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", header=\"{header_name}\"",
                 expires_in(300)
             ))
@@ -1469,7 +1516,7 @@ mod tests {
         // Build a challenge header with the invalid request field
         let challenge_header = crate::header::build_www_authenticate_header(
             "test-challenge",
-            "test.example",
+            "127.0.0.1",
             &invalid_request_b64,
             Some(&expires_in(300)),
         )
@@ -1625,7 +1672,7 @@ mod tests {
             .unwrap(),
         );
         let challenge_header = format!(
-            "Payment id=\"test-challenge\", realm=\"test.example\", intent=\"charge\", request=\"{request_b64}\""
+            "Payment id=\"test-challenge\", realm=\"127.0.0.1\", intent=\"charge\", request=\"{request_b64}\""
         );
 
         // Create a mock server that returns this malformed challenge
@@ -1688,7 +1735,7 @@ mod tests {
             .unwrap(),
         );
         let challenge_header = format!(
-            "Payment id=\"test-challenge\", realm=\"test.example\", method=\"example\", intent=\"charge\", request=\"{request_b64}\""
+            "Payment id=\"test-challenge\", realm=\"127.0.0.1\", method=\"example\", intent=\"charge\", request=\"{request_b64}\""
         );
 
         // Create a mock server that returns this challenge
@@ -1839,7 +1886,7 @@ mod tests {
         let request_b64 = crate::header::encode_base64url_jcs(&charge_request).unwrap();
         let challenge_header = crate::header::build_www_authenticate_header(
             "test-challenge",
-            "test.example",
+            "127.0.0.1",
             &request_b64,
             Some(&expires_in(300)),
         )
@@ -1948,5 +1995,67 @@ mod tests {
             "expected InvalidChargeRequest for amount=-1, got {result:?}"
         );
         assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
+    }
+
+    // Issue #480: a challenge's realm must name the host that was requested.
+    #[test]
+    fn realm_names_host_accepts_bare_hosts_and_urls_for_the_requested_host() {
+        let url = "https://api.example.com/resource";
+        for realm in [
+            "api.example.com",
+            "API.example.com",
+            "api.example.com:8443",
+            "https://api.example.com",
+            "https://api.example.com/payments",
+        ] {
+            assert!(realm_names_host(realm, url), "{realm} should name {url}");
+        }
+    }
+
+    #[test]
+    fn realm_names_host_refuses_other_hosts() {
+        let url = "https://api.example.com/resource";
+        for realm in [
+            "pay.other.example",
+            "https://pay.other.example",
+            "example.com",
+            "api.example.com.evil.example",
+            "",
+        ] {
+            assert!(
+                !realm_names_host(realm, url),
+                "{realm:?} must not name {url}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_challenge_for_another_realm_is_refused_unless_allowed() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+        let resource = MockResource::spawn_with_realm(
+            charge_request(true),
+            Some(expires_in(300)),
+            "pay.other.example",
+        )
+        .await;
+
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let refused = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+        assert!(
+            matches!(&refused, Err(MppError::InvalidChallenge { reason }) if reason.contains("realm")),
+            "a foreign realm must be refused before signing, got {refused:?}"
+        );
+
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5))
+            .expect("client")
+            .with_allowed_realms(["pay.other.example"]);
+        let paid = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+        assert!(paid.is_ok(), "an allowed realm must be paid, got {paid:?}");
     }
 }

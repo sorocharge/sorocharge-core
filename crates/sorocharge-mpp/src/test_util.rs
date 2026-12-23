@@ -389,10 +389,47 @@ impl MockResource {
         paid_headers: HeaderMap,
         paid_body: String,
     ) -> Self {
+        Self::spawn_full(
+            charge,
+            expires,
+            paid_status,
+            paid_headers,
+            paid_body,
+            // The mock serves on 127.0.0.1, so this realm names its host.
+            "127.0.0.1",
+        )
+        .await
+    }
+
+    /// A mock whose challenge carries `realm` instead of its own host.
+    pub(crate) async fn spawn_with_realm(
+        charge: ChargeRequest,
+        expires: Option<String>,
+        realm: &str,
+    ) -> Self {
+        Self::spawn_full(
+            charge,
+            expires,
+            StatusCode::OK,
+            HeaderMap::new(),
+            "paid resource body\n".to_string(),
+            realm,
+        )
+        .await
+    }
+
+    async fn spawn_full(
+        charge: ChargeRequest,
+        expires: Option<String>,
+        paid_status: StatusCode,
+        paid_headers: HeaderMap,
+        paid_body: String,
+        realm: &str,
+    ) -> Self {
         let state = Arc::new(MockResourceState {
             charge,
             id: "test-challenge".to_string(),
-            realm: "test.example".to_string(),
+            realm: realm.to_string(),
             expires,
             paid_status,
             paid_headers,

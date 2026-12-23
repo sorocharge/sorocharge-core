@@ -230,6 +230,13 @@ impl DecodedPayment {
     }
 }
 
+/// Whether [`Facilitator::validate_decoded`] simulates the client's envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Simulate {
+    Yes,
+    No,
+}
+
 /// Applies `X402Error`'s rule for `settle`: a failure is reported as a
 /// spec-shaped `SettlementResponse { success: false, .. }`, never as `Err`.
 ///
@@ -571,6 +578,28 @@ impl<'a> Facilitator<'a> {
                     .to_string(),
             });
         }
+        // The payload must echo the deal it accepted (issue #474): a client
+        // that signed for other terms than the server is settling has not
+        // agreed to them, even when the transfer itself matches.
+        let accepted = &request.payment_payload.accepted;
+        let required = &request.payment_requirements;
+        for (field, matches) in [
+            ("amount", accepted.amount == required.amount),
+            ("asset", accepted.asset == required.asset),
+            ("payTo", accepted.pay_to == required.pay_to),
+            (
+                "maxTimeoutSeconds",
+                accepted.max_timeout_seconds == required.max_timeout_seconds,
+            ),
+        ] {
+            if !matches {
+                return Err(X402Error::InvalidPaymentPayload {
+                    reason: format!(
+                        "payload.accepted.{field} does not match paymentRequirements.{field}"
+                    ),
+                });
+            }
+        }
         let network = self.network_for(&request.payment_requirements.network)?;
         // The spec defines only the sponsored flow. Settling anything else
         // would pay a fee that one side was told is not sponsored.
@@ -628,14 +657,21 @@ impl<'a> Facilitator<'a> {
     /// signature.
     async fn validate(&self, request: &VerifyRequest) -> Result<ChargeParams, X402Error> {
         let (network, payment) = self.decode(request)?;
-        self.validate_decoded(request, network, &payment).await
+        self.validate_decoded(request, network, &payment, Simulate::Yes)
+            .await
     }
 
+    /// Validates a decoded payment. With [`Simulate::No`] it skips the
+    /// read-only simulation of the client's envelope: `settle` re-simulates
+    /// the rebuilt transaction and checks its transfer effects before
+    /// submitting, so a first simulation there is a redundant round trip
+    /// (issue #475).
     async fn validate_decoded(
         &self,
         request: &VerifyRequest,
         network: &NetworkState<'a>,
         payment: &DecodedPayment,
+        simulate: Simulate,
     ) -> Result<ChargeParams, X402Error> {
         let DecodedPayment {
             envelope,
@@ -724,6 +760,9 @@ impl<'a> Facilitator<'a> {
             reason: e.to_string(),
         })?;
 
+        if simulate == Simulate::No {
+            return Ok(params);
+        }
         let simulation = self
             .bounded_rpc(
                 "simulateTransaction",
@@ -943,12 +982,12 @@ impl<'a> Facilitator<'a> {
             }
 
             let params = match self
-                .validate_decoded(request, network_state, &payment)
+                .validate_decoded(request, network_state, &payment, Simulate::No)
                 .await
             {
                 Ok(params) => params,
-                // A duplicate may have landed since the lookup above, which
-                // makes this simulation fail; report its outcome instead.
+                // A duplicate may have landed since the lookup above;
+                // report its outcome instead of this error.
                 Err(_) if self.store.get(&key)?.is_some() => continue,
                 Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
             };
@@ -1704,6 +1743,8 @@ mod tests {
         let params = charge_params(&payer.address());
         let mut request = request_for(&params, &payer);
         request.payment_requirements.max_timeout_seconds = 0;
+        request.payment_payload.accepted.max_timeout_seconds =
+            request.payment_requirements.max_timeout_seconds;
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
@@ -1738,6 +1779,8 @@ mod tests {
         let mut request = request_for(&params, &payer);
         let config = FacilitatorConfig::default();
         request.payment_requirements.max_timeout_seconds = config.max_timeout_seconds + 1;
+        request.payment_payload.accepted.max_timeout_seconds =
+            request.payment_requirements.max_timeout_seconds;
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
@@ -1776,6 +1819,8 @@ mod tests {
         let mut request = request_for(&params, &payer);
         let config = FacilitatorConfig::default();
         request.payment_requirements.max_timeout_seconds = config.max_timeout_seconds;
+        request.payment_payload.accepted.max_timeout_seconds =
+            request.payment_requirements.max_timeout_seconds;
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
@@ -1944,14 +1989,13 @@ mod tests {
             rpc.methods(),
             vec![
                 "getLatestLedger".to_string(),
-                "simulateTransaction".to_string(),
                 "getLedgerEntries".to_string(),
                 "simulateTransaction".to_string(),
                 "sendTransaction".to_string(),
                 "getTransaction".to_string(),
             ],
-            "settlement must resolve the latest ledger and simulate during validation, \
-             then read the facilitator account, re-simulate, submit, and poll"
+            "settlement must resolve the latest ledger, read the facilitator account, \
+             simulate the rebuilt transaction once, submit, and poll (issue #475)"
         );
 
         let submitted = rpc.submitted_transactions();
@@ -2296,6 +2340,7 @@ mod tests {
         let mut request = fx.request();
         assert!(facilitator.settle(&request).await.expect("settle").success);
         request.payment_requirements.amount = (AMOUNT * 100).to_string();
+        request.payment_payload.accepted.amount = request.payment_requirements.amount.clone();
         let forged = facilitator.settle(&request).await.expect("settle");
         assert!(!forged.success);
         assert!(forged.error_reason.unwrap().contains("different payment"));
@@ -2793,9 +2838,10 @@ mod tests {
             "expected RpcTimeout for getAccount, got {result:?}"
         );
 
-        // 4. settle -> simulateTransaction (the second simulation call)
+        // 4. settle -> simulateTransaction (settle simulates only the rebuilt
+        //    transaction, issue #475)
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
-        rpc.hang_method_after("simulateTransaction", 1);
+        rpc.hang_method("simulateTransaction");
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
         let facilitator = Facilitator::new(
             &rpc_client,
@@ -2945,5 +2991,81 @@ mod tests {
             !tx_source_matches(&source, &contract),
             "a contract ScAddress must never match — only account addresses are valid payers"
         );
+    }
+
+    // Issue #474: the payload must echo the deal terms of paymentRequirements.
+    async fn validate_with_mutated_accepted(mutate: impl Fn(&mut VerifyRequest)) -> X402Error {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let mut request = request_for(&params, &payer);
+        mutate(&mut request);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        )
+        .expect("supported network");
+        let err = facilitator
+            .validate(&request)
+            .await
+            .expect_err("a mismatched accepted field must be rejected");
+        assert!(
+            rpc.methods().is_empty(),
+            "a mismatched accepted field must fail before any RPC call"
+        );
+        err
+    }
+
+    fn assert_names_field(err: X402Error, field: &str) {
+        match err {
+            X402Error::InvalidPaymentPayload { reason } => assert!(
+                reason.contains(&format!("payload.accepted.{field} ")),
+                "error should name {field}, got: {reason}"
+            ),
+            other => panic!("expected InvalidPaymentPayload, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_amount() {
+        let err = validate_with_mutated_accepted(|r| {
+            r.payment_payload.accepted.amount = "9999999".to_string();
+        })
+        .await;
+        assert_names_field(err, "amount");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_asset() {
+        let err = validate_with_mutated_accepted(|r| {
+            r.payment_payload.accepted.asset =
+                "CBQHNAXSI55GX43VMVNEFJEGJY654XUAAIEV65JYEIYYE3UXQF74ZE5R".to_string();
+        })
+        .await;
+        assert_names_field(err, "asset");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_pay_to() {
+        let err = validate_with_mutated_accepted(|r| {
+            r.payment_payload.accepted.pay_to =
+                "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7".to_string();
+        })
+        .await;
+        assert_names_field(err, "payTo");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_rejects_mismatched_accepted_max_timeout_seconds() {
+        let err = validate_with_mutated_accepted(|r| {
+            r.payment_payload.accepted.max_timeout_seconds = 9999;
+        })
+        .await;
+        assert_names_field(err, "maxTimeoutSeconds");
     }
 }

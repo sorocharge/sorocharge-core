@@ -792,6 +792,15 @@ impl X402Client {
             })?;
         let payment_required = decode_header_json::<PaymentRequired>(header_value)
             .map_err(|reason| X402Error::InvalidPaymentRequired { reason })?;
+        // This client implements x402 version 2 only (issue #473).
+        if payment_required.x402_version != 2 {
+            return Err(X402Error::InvalidPaymentRequired {
+                reason: format!(
+                    "unsupported x402Version {}: this client implements version 2 only",
+                    payment_required.x402_version
+                ),
+            });
+        }
 
         // Refuse to pay for a resource other than the one requested. This
         // runs before any terms are selected or anything is signed.
@@ -2423,5 +2432,41 @@ mod tests {
             payload.accepted.pay_to, PAY_TO,
             "when amounts are equal, the first matching entry must be chosen"
         );
+    }
+
+    // Issue #473: a PaymentRequired whose x402Version is not 2 is refused
+    // before anything is signed or sent.
+    async fn version_result(version: u32) -> (Result<reqwest::Response, X402Error>, u32) {
+        let mut terms = payment_required("stellar:testnet");
+        terms.x402_version = version;
+        let resource = MockResource::spawn(terms).await;
+        let client = permissive_client();
+        let signer = TestSigner::from_seed([0x55; 32]);
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await;
+        (result, resource.request_count())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_payment_required_with_x402_version_1_or_3() {
+        for version in [1, 3] {
+            let (result, requests) = version_result(version).await;
+            assert!(
+                matches!(result, Err(X402Error::InvalidPaymentRequired { .. })),
+                "expected InvalidPaymentRequired for version {version}, got {result:?}"
+            );
+            assert_eq!(
+                requests, 1,
+                "no paid retry may be sent for version {version}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepts_payment_required_with_x402_version_2() {
+        let (result, requests) = version_result(2).await;
+        assert!(result.is_ok(), "version 2 must succeed, got {result:?}");
+        assert_eq!(requests, 2);
     }
 }
