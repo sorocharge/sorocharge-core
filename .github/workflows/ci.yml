@@ -386,3 +386,6 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
         with:
           baseline-rev: v0.1.2
+          # sorocharge-tx is new in 0.2.0, so v0.1.2 has no version of it to
+          # compare against. Drop this line once a release includes it.
+          exclude: sorocharge-tx
