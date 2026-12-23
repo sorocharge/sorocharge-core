@@ -1,0 +1,84 @@
+name: release
+
+# Publishes sorocharge-signer, sorocharge-x402 and sorocharge-mpp to
+# crates.io when a version tag (vX.Y.Z) is pushed.
+#
+# The crates.io token is the maintainer's: add an API token with the
+# publish-new and publish-update scopes as the CARGO_REGISTRY_TOKEN secret,
+# on the repository or on the `crates-io` environment (where required
+# reviewers can gate every publish). Without it the job stops before doing
+# anything else, so nothing is ever half-published.
+#
+# Every `uses:` is pinned to a commit SHA, as in ci.yml.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  # One release at a time; never cancel one half way through a publish.
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: crates-io
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - name: Require the crates.io token
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is not set. Add a crates.io API token (publish-new, publish-update) as a repository or crates-io environment secret, then re-run this workflow. Nothing was published."
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.1
+
+      - name: Check the tag matches every crate's version
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          mismatched="$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r --arg v "$tag_version" '.packages[] | select(.version != $v) | "\(.name) \(.version)"')"
+          if [ -n "$mismatched" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the crate versions: $mismatched"
+            exit 1
+          fi
+          echo "VERSION=$tag_version" >> "$GITHUB_ENV"
+
+      - name: Dry run the whole workspace before publishing anything
+        # The same check ci.yml runs on every pull request: if any crate
+        # would fail to package or verify, stop here, before the first
+        # upload.
+        run: cargo publish --workspace --dry-run --locked
+
+      - name: Publish in dependency order
+        # One crate at a time, skipping a version crates.io already has, so
+        # re-running after a failure part way through finishes the release
+        # instead of failing on the crates that already made it. cargo
+        # waits for each upload to reach the index before the next crate,
+        # which depends on it, is verified.
+        run: |
+          set -euo pipefail
+          for crate in sorocharge-signer sorocharge-x402 sorocharge-mpp; do
+            if curl --silent --fail --output /dev/null \
+              --user-agent "sorocharge-core release workflow (https://github.com/${GITHUB_REPOSITORY})" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}"; then
+              echo "${crate} ${VERSION} is already on crates.io; skipping"
+              continue
+            fi
+            cargo publish --package "$crate" --locked
+          done
