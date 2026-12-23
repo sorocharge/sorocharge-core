@@ -581,7 +581,10 @@ Ok(Self {
     ///
     /// `current_ledger` is the caller-supplied result of a `getLatestLedger`
     /// RPC call, used to compute the authorization entry's expiration per
-    /// the spec's `currentLedger + ceil(maxTimeoutSeconds / 5)` formula.
+    /// the spec's `currentLedger + ceil(maxTimeoutSeconds /
+    /// estimatedLedgerSeconds)` formula, with half the allowance kept as a
+    /// margin. The ledger close time is measured through the RPC client set
+    /// with `with_rpc`, or taken as the spec's 5 s when there is none.
     /// Fetching it is left to the caller rather than done here so this
     /// method doesn't have to own an RPC client for a single read.
     ///

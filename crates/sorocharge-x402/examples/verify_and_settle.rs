@@ -157,12 +157,20 @@ async fn main() {
         .sequence;
 
     // Derived from max_timeout_seconds below the same way X402Client does:
-    // the facilitator caps the entry's expiration at
-    // currentLedger + ceil(maxTimeoutSeconds / 5), so building it with an
-    // unrelated expiration here would fail that check.
+    // half of ceil(maxTimeoutSeconds / ledger close time), with the close
+    // time measured from the network (5 s only when it cannot be). The
+    // facilitator caps the entry's expiration at currentLedger +
+    // ceil(maxTimeoutSeconds / its own measurement), so an entry sized with
+    // a fixed 5 s would fail that check on a network slower than 5 s.
     const MAX_TIMEOUT_SECONDS: u64 = 60;
-    let valid_until_ledger =
-        current_ledger + u32::try_from(MAX_TIMEOUT_SECONDS.div_ceil(5)).unwrap();
+    let ledger_close = sorocharge_signer::estimate_ledger_close(
+        &rpc,
+        current_ledger,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    let valid_until_ledger = current_ledger
+        + u32::try_from(ledger_close.ledgers_within(MAX_TIMEOUT_SECONDS).div_ceil(2)).unwrap();
 
     let params = ChargeParams {
         asset_contract: asset_contract_str
