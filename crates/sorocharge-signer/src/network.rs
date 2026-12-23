@@ -10,6 +10,58 @@ const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 #[cfg(feature = "http")]
 const MAX_RETRY_ATTEMPTS: u32 = 3;
 
+/// Attempts and backoff for [`retry_get_with_config`] (issue #465).
+///
+/// The default is exactly what [`retry_get`] does: 3 attempts, `1s` then
+/// `2s` between them, no jitter.
+#[cfg(feature = "http")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryConfig {
+    /// Attempts in all, the first included. `0` is treated as `1`.
+    pub max_attempts: u32,
+    /// The wait after the first failed attempt; it doubles after each
+    /// further one.
+    pub base_delay: Duration,
+    /// The longest a single wait may be.
+    pub max_delay: Duration,
+    /// When true, each wait is drawn at random from zero up to the computed
+    /// delay ("full jitter"), so many clients that failed together do not
+    /// all retry at the same moment.
+    pub jitter: bool,
+}
+
+#[cfg(feature = "http")]
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: MAX_RETRY_ATTEMPTS,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(30),
+            jitter: false,
+        }
+    }
+}
+
+/// The wait after failed attempt `attempt` (counting from 1) under `config`.
+#[cfg(feature = "http")]
+fn backoff_for(config: &RetryConfig, attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(31);
+    let delay = config
+        .base_delay
+        .saturating_mul(1u32 << doublings)
+        .min(config.max_delay);
+    if !config.jitter || delay.is_zero() {
+        return delay;
+    }
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_err() {
+        // No entropy: wait half the delay rather than none.
+        return delay / 2;
+    }
+    let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+    Duration::from_nanos(u64::from_le_bytes(buf) % nanos.max(1))
+}
+
 /// Maps a Stellar network passphrase to its CAIP-2 identifier.
 ///
 /// Exists so the x402 and MPP adapters share one mapping instead of each
@@ -92,9 +144,36 @@ pub async fn retry_get<F, E>(
 where
     F: Fn(String) -> E,
 {
+    retry_get_with_config(http, url, RetryConfig::default(), map_error).await
+}
+
+/// [`retry_get`] with the attempts and backoff set by `config` (issue #465):
+/// the wait after failed attempt `n` is `base_delay * 2^(n-1)`, capped at
+/// `max_delay`, and drawn at random below that when `config.jitter` is set.
+/// As in `retry_get`, only connection-level failures are retried and the
+/// last attempt never waits.
+///
+/// # Parameters
+///
+/// - `http` — the (already timeout-configured) `reqwest::Client`.
+/// - `url` — the URL to GET, cloned per attempt.
+/// - `config` — attempts and backoff.
+/// - `map_error` — converts a failure reason string into the caller's error
+///   type.
+#[cfg(feature = "http")]
+pub async fn retry_get_with_config<F, E>(
+    http: &reqwest::Client,
+    url: impl reqwest::IntoUrl + Clone,
+    config: RetryConfig,
+    map_error: F,
+) -> Result<reqwest::Response, E>
+where
+    F: Fn(String) -> E,
+{
+    let max_attempts = config.max_attempts.max(1);
     let mut attempt = 0u32;
     let mut last_error = map_error("exhausted retries".to_string());
-    while attempt < MAX_RETRY_ATTEMPTS {
+    while attempt < max_attempts {
         attempt += 1;
         match http.get(url.clone()).send().await {
             Ok(resp) => {
@@ -104,13 +183,8 @@ where
             }
             Err(e) => {
                 last_error = map_error(format!("request attempt {attempt} failed: {e}"));
-                if attempt < MAX_RETRY_ATTEMPTS {
-                    // Exponential backoff: 1s after attempt 1, 2s after
-                    // attempt 2. The final attempt never sleeps, so there is
-                    // no 4s step.
-                    let backoff =
-                        Duration::from_secs(2u64.saturating_pow(attempt.saturating_sub(1)));
-                    tokio::time::sleep(backoff).await;
+                if attempt < max_attempts {
+                    tokio::time::sleep(backoff_for(&config, attempt)).await;
                 }
             }
         }
@@ -196,6 +270,56 @@ mod tests {
         /// no third (4s) sleep — the exact "1s, 2s, no 4s" correction this
         /// change documents. (A spurious 4s sleep would push the total past
         /// 4s; the per-attempt timeout can never make up that gap.)
+        #[tokio::test(start_paused = true)]
+        async fn retry_respects_custom_config_and_jitter_bounds() {
+            let (http, url) = refused_client().await;
+            let config = RetryConfig {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(200),
+                max_delay: Duration::from_secs(2),
+                jitter: true,
+            };
+            let start = tokio::time::Instant::now();
+            let result =
+                retry_get_with_config(&http, url, config, |reason| TestError { reason }).await;
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(result, Err(TestError { ref reason }) if reason.contains("request attempt 3")),
+                "expected 3 attempts, got {result:?}"
+            );
+            // Jittered waits stay below 200ms and 400ms; the three bounded
+            // request timeouts add at most 30ms.
+            assert!(
+                elapsed < Duration::from_millis(630),
+                "jittered backoff exceeded its bounds: {elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn backoff_doubles_and_is_capped() {
+            let config = RetryConfig {
+                max_attempts: 10,
+                base_delay: Duration::from_millis(100),
+                max_delay: Duration::from_millis(500),
+                jitter: false,
+            };
+            let delays: Vec<_> = (1..=5).map(|n| backoff_for(&config, n)).collect();
+            assert_eq!(
+                delays,
+                [100, 200, 400, 500, 500]
+                    .map(Duration::from_millis)
+                    .to_vec()
+            );
+            assert_eq!(
+                backoff_for(&RetryConfig::default(), 1),
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                backoff_for(&RetryConfig::default(), 2),
+                Duration::from_secs(2)
+            );
+        }
+
         #[tokio::test(start_paused = true)]
         async fn backoff_sleeps_total_three_seconds() {
             let (http, url) = refused_client().await;

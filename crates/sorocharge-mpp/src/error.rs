@@ -120,6 +120,11 @@ pub enum MppError {
     /// charge requests, credentials, and receipts. Using `InvalidChargeRequest`
     /// for all callers was misleading when encoding credentials or receipts.
     EncodingFailed { reason: String },
+    /// A pull-mode credential's `source` DID does not name the challenge's
+    /// network and the account that signed the auth entry. `payer` is the
+    /// DID that would have matched. The spec makes `source` optional, so it
+    /// is only checked when present (issue #460).
+    PayerSourceMismatch { source: String, payer: String },
     /// A network identifier this crate does not have a CAIP-2 mapping for.
     ///
     /// Returned by `caip2_for_passphrase` in `network.rs` when given a network
@@ -376,6 +381,10 @@ impl fmt::Display for MppError {
                 write!(f, "invalid charge request: {reason}")
             }
             Self::EncodingFailed { reason } => write!(f, "encoding failed: {reason}"),
+            Self::PayerSourceMismatch { source, payer } => write!(
+                f,
+                "credential source {source} does not match the payer {payer}"
+            ),
             Self::UnsupportedNetwork { network } => write!(f, "unsupported network: {network}"),
             Self::ChallengeExpired => write!(f, "challenge has expired"),
             Self::FeeExceedsCeiling {
@@ -523,6 +532,7 @@ impl MppError {
                 ("invalid-payload", "Invalid Payment Payload", 402, true)
             }
             Self::ForbiddenCredentialType
+            | Self::PayerSourceMismatch { .. }
             | Self::HashAlreadyConsumed
             | Self::PushModeForbidsFeePayer
             | Self::ServerAddressConflict
@@ -764,6 +774,14 @@ mod problem_details_tests {
                 402,
             ),
             (MppError::ServerAddressConflict, "verification-failed", 402),
+            (
+                MppError::PayerSourceMismatch {
+                    source: "did:pkh:stellar:testnet:A".into(),
+                    payer: "A".into(),
+                },
+                "verification-failed",
+                402,
+            ),
             (
                 MppError::RpcFailed {
                     reason: "test".into(),

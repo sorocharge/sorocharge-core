@@ -6,6 +6,7 @@ import { Base64, Json } from "ox";
 
 const referencePackage = "@stellar/mpp";
 const referenceVersion = "0.7.1";
+import { URL } from "node:url";
 const outDir = new URL("./fixtures/", import.meta.url);
 
 const request = {

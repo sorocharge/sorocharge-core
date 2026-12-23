@@ -1268,6 +1268,7 @@ impl<'a> MppServer<'a> {
             Payload::Transaction { transaction } => {
                 self.verify_pull_mode(
                     transaction,
+                    credential.source.as_deref(),
                     expected,
                     expires_at,
                     current_time,
@@ -1284,6 +1285,7 @@ impl<'a> MppServer<'a> {
     async fn verify_pull_mode(
         &self,
         transaction_b64: &str,
+        source: Option<&str>,
         expected: &ChargeRequest,
         expires_at: u64,
         current_time: u64,
@@ -1325,6 +1327,22 @@ impl<'a> MppServer<'a> {
             return Err(MppError::VerificationFailed {
                 reason: "transaction's transfer does not match the charge request".to_string(),
             });
+        }
+        // Issue #460: a stated source must name this network and the payer
+        // that signed the auth entry, or the receipt would vouch for an
+        // identity nobody proved. The spec makes `source` optional, so a
+        // credential without one is still accepted.
+        if let Some(source) = source {
+            let payer_did = format!(
+                "did:pkh:{}:{}",
+                expected.method_details.network, transfer.from
+            );
+            if source != payer_did {
+                return Err(MppError::PayerSourceMismatch {
+                    source: source.to_string(),
+                    payer: payer_did,
+                });
+            }
         }
 
         let current_ledger = call_with_timeout(
@@ -2561,6 +2579,89 @@ mod tests {
             matches!(result, Err(MppError::ChallengeExpired)),
             "expected ChallengeExpired with injected time past expiry, got {result:?}"
         );
+    }
+
+    /// Issue #460: a pull-mode credential's `source` must name the network
+    /// and the payer that signed the auth entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_mode_checks_the_credential_source_against_the_payer() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address(), CURRENT_LEDGER + 60);
+        let entry = signed_entry(&params, &payer);
+        let expires = now_unix_seconds() + 300;
+        let tx = build_unsponsored_transaction(
+            &params,
+            &entry,
+            account_id(&payer.address()),
+            SequenceNumber(ACCOUNT_SEQ_NUM),
+            200,
+            SorobanTransactionData::default(),
+            expires,
+        )
+        .expect("unsponsored transaction");
+        let transaction = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        })
+        .to_xdr_base64(Limits::none())
+        .expect("encode envelope");
+        let expected = charge_request(false);
+        let server = MppServer::new(
+            &rpc_client,
+            &payer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let credential_with = |source: Option<String>| {
+            let mut credential = credential_for(
+                &expected,
+                Payload::Transaction {
+                    transaction: transaction.clone(),
+                },
+            );
+            credential.challenge.expires = Some(format_rfc3339(expires));
+            credential.source = source;
+            credential
+        };
+        let network = &expected.method_details.network;
+        let someone_else = TestSigner::from_seed([0x99; 32]).address();
+
+        for wrong in [
+            format!("did:pkh:{network}:{someone_else}"),
+            format!("did:pkh:stellar:pubnet:{}", payer.address()),
+            payer.address().to_string(),
+        ] {
+            let result = server
+                .verify_credential(
+                    &credential_with(Some(wrong.clone())),
+                    &expected,
+                    now_unix_seconds(),
+                    false,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(MppError::PayerSourceMismatch { ref source, .. }) if *source == wrong),
+                "source {wrong} must be refused, got {result:?}"
+            );
+        }
+
+        let right = format!("did:pkh:{network}:{}", payer.address());
+        for source in [Some(right), None] {
+            let result = server
+                .verify_credential(
+                    &credential_with(source.clone()),
+                    &expected,
+                    now_unix_seconds(),
+                    false,
+                )
+                .await;
+            assert!(
+                !matches!(result, Err(MppError::PayerSourceMismatch { .. })),
+                "source {source:?} must pass the source check, got {result:?}"
+            );
+        }
     }
 
     /// Regression test for the sibling fix: with no `expires` on the

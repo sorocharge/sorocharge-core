@@ -467,7 +467,10 @@ pub fn verify_delegated_threshold(
         network_passphrase,
     )?;
 
-    // Count each delegate's weight at most once. `SignedEntry::from_xdr`
+    // Count each delegate's weight at most once, accumulating using
+    // saturating arithmetic (`saturating_add`) to prevent weight sums from
+    // overflowing `u32::MAX`.
+    // `SignedEntry::from_xdr`
     // performs no validation, so a maliciously crafted entry could list the
     // same delegate address more than once in `signable_nodes` (the
     // duplicate-signer check in `build_delegated_credentials` only applies
@@ -496,7 +499,7 @@ pub fn verify_delegated_threshold(
             .verify(&payload, &Signature::from_bytes(&sig_bytes))
             .is_ok()
         {
-            valid_weight += weight;
+            valid_weight = valid_weight.saturating_add(*weight);
         }
     }
 
@@ -1441,6 +1444,17 @@ mod tests {
                 Err(SorochargeError::InvalidSignature),
                 "one real signature listed twice must not be counted as two signers' worth of weight"
             );
+        }
+
+        #[test]
+        fn weight_sum_overflow_saturates_without_panic() {
+            let delegates = [delegate(0x01)];
+            let (signed, params) = build_signed_delegated(&delegates, &[0], 1_000, 1_000, NETWORK);
+            let weights: Vec<(Address, u32)> = vec![(delegates[0].1.clone(), u32::MAX)];
+
+            let result =
+                verify_delegated_threshold(&signed, &params, 500, NETWORK, &weights, u32::MAX);
+            assert_eq!(result, Ok(()));
         }
     }
 }

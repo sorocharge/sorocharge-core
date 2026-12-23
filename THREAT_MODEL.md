@@ -37,6 +37,12 @@ The payer controls the signing key for the payer address.
 The payee/facilitator receives a signed credential from a payer and verifies it before
 submitting it to the network.
 
+**MPP-specific defences (#483):**
+- **Challenge-parameter tampering**: the server checks that a credential echoes the challenge it issued (`id`, `realm`, `expires`), and with `MppServerConfig::hmac_key` set, the challenge `id` is an HMAC over the request, realm, network and intent, so altered parameters fail as `ChallengeHMACMismatch`.
+- **Push-mode replay and front-running**: the caller reports whether a transaction hash was already consumed (`HashAlreadyConsumed`), the credential's `source` must match the transfer's payer (#431), and a transaction created before the challenge was issued is refused (#430).
+- **Payer overcharge**: `MppClient` refuses, before signing, a challenge whose amount is over `MppClientConfig::max_amount` or whose simulated fee is over its fee ceiling. The signed auth entry fixes asset, amount and recipient, and the server checks them with `verify_entry`.
+- **Fee burn by replayed settles**: a pull-mode auth entry's nonce is spent on chain once it settles. A sponsored replay fails the server's simulation before the server submits or pays for anything, and an unsponsored replay is rejected by the network on its spent sequence number or nonce.
+
 **Defended against:**
 - **Invalid credential acceptance**: `verify_entry` performs a strict order of checks:
   1. Amount non-positive
