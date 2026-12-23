@@ -40,6 +40,9 @@ jobs:
       pull-requests: write
       statuses: write
       checks: read
+      # Read the pull_request workflow runs, whose start times say when the
+      # head commit was pushed (for a bare "/approve" comment).
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

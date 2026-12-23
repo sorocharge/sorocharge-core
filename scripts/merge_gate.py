@@ -38,6 +38,9 @@ REPO = os.environ["GITHUB_REPOSITORY"]
 TOKEN = os.environ["GH_TOKEN"]
 CONFIG_PATH = os.environ.get("MERGE_GATE_CONFIG", ".github/merge-gate.json")
 APPROVE_RE = re.compile(r"^\s*/approve\s+([0-9a-f]{7,40})\b", re.IGNORECASE | re.MULTILINE)
+# A comment that is just "/approve": it approves the commit that was the
+# pull request's head when the comment was written (see head_since).
+BARE_APPROVE_RE = re.compile(r"^\s*/approve\s*$", re.IGNORECASE)
 SENSITIVE_PREFIXES = (".github/", "scripts/malware_scan.py", "security/")
 
 
@@ -70,7 +73,10 @@ def get_all(path: str) -> list:
         status, data = api("GET", f"{path}{sep}per_page=100&page={page}")
         if status != 200:
             raise RuntimeError(f"GET {path} failed: {status} {data}")
-        batch = data if isinstance(data, list) else data.get("check_runs", [])
+        if isinstance(data, list):
+            batch = data
+        else:
+            batch = data.get("check_runs", data.get("workflow_runs", []))
         items.extend(batch)
         if len(batch) < 100:
             return items
@@ -85,6 +91,29 @@ def is_maintainer(login: str, config: dict, cache: dict) -> bool:
         role = (data or {}).get("role_name", "") if status == 200 else ""
         cache[login] = role in ("admin", "maintain")
     return cache[login]
+
+
+def head_since(pr: dict, head: str) -> str | None:
+    """When `head` last became this pull request's head, by GitHub's clock.
+
+    That is when GitHub started the latest `pull_request` workflow run for
+    this commit on this pull request's branch. The latest, not the first: a
+    branch pushed back to an older commit gets a new run, and an approval
+    written before that push must not count. Commit dates are set by whoever
+    made the commit, so they can't be trusted for this; run times are
+    GitHub's. None when no such run exists yet, and then a bare "/approve"
+    counts for nothing.
+    """
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    times = []
+    for run in get_all(f"/actions/runs?event=pull_request&head_sha={head}"):
+        if run.get("head_sha") != head or run.get("head_branch") != pr["head"]["ref"]:
+            continue
+        if ((run.get("head_repository") or {}).get("full_name")) != head_repo:
+            continue
+        if run.get("created_at"):
+            times.append(run["created_at"])
+    return max(times) if times else None
 
 
 def find_approval(pr: dict, head: str, config: dict, cache: dict) -> str | None:
@@ -107,10 +136,19 @@ def find_approval(pr: dict, head: str, config: dict, cache: dict) -> str | None:
             and is_maintainer(login, config, cache)
         ):
             return login
+    since = None
     for comment in get_all(f"/issues/{number}/comments"):
         login = (comment.get("user") or {}).get("login", "")
-        for prefix in APPROVE_RE.findall(comment.get("body") or ""):
+        body = comment.get("body") or ""
+        for prefix in APPROVE_RE.findall(body):
             if head.lower().startswith(prefix.lower()) and is_maintainer(login, config, cache):
+                return login
+        if BARE_APPROVE_RE.match(body):
+            # Counts only if written after this commit became the head, so a
+            # push after the comment needs a new one. ISO 8601 UTC strings
+            # from the API compare correctly as text.
+            since = since or head_since(pr, head) or "~"
+            if (comment.get("created_at") or "") > since and is_maintainer(login, config, cache):
                 return login
     return None
 
@@ -173,7 +211,7 @@ def evaluate(pr: dict, config: dict, cache: dict) -> None:
     owners = " or ".join("@" + m for m in config["maintainers"])
     approver = find_approval(pr, head, config, cache)
     if not approver:
-        set_status(head, context, "pending", f"Waiting for {owners} to approve {short}.{note}")
+        set_status(head, context, "pending", f"Waiting for {owners} to approve: comment /approve.{note}")
         print("  no maintainer approval on this commit yet")
         return
 
@@ -198,7 +236,7 @@ def evaluate(pr: dict, config: dict, cache: dict) -> None:
         set_status(
             head, context, "pending",
             f"Approved and green, but behind {pr['base']['ref']}: press Update branch, "
-            "then approve the new commit.",
+            "then comment /approve again.",
         )
         print(f"  behind {pr['base']['ref']} by {compare['behind_by']} commits")
         return
@@ -240,7 +278,8 @@ def pull_requests_for_event() -> list[dict]:
     elif event_name == "issue_comment":
         if not (event.get("issue") or {}).get("pull_request"):
             return []
-        if not APPROVE_RE.search((event.get("comment") or {}).get("body") or ""):
+        body = (event.get("comment") or {}).get("body") or ""
+        if not (APPROVE_RE.search(body) or BARE_APPROVE_RE.match(body)):
             return []
         numbers = [event["issue"]["number"]]
     elif event_name == "workflow_run":
