@@ -112,6 +112,8 @@ pub(crate) enum MockGetTransaction {
     Failed,
     /// A successful response whose transaction is still pending.
     Pending,
+    /// A successful response for a transaction the RPC has not seen.
+    NotFound,
     /// A successful response reporting a confirmed transaction without its envelope.
     Confirmed,
     /// A successful response containing a confirmed transaction envelope.
@@ -272,6 +274,11 @@ async fn handle_rpc(
                 }
                 Some(MockGetTransaction::Failed) => json!({
                     "status": "FAILED",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
+                }),
+                Some(MockGetTransaction::NotFound) => json!({
+                    "status": "NOT_FOUND",
                     "latestLedger": state.latest_ledger,
                     "latestLedgerCloseTime": state.latest_ledger_close_time,
                 }),

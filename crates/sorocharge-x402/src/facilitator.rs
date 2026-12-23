@@ -1711,7 +1711,9 @@ mod tests {
     /// funds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejects_a_transfer_from_the_facilitators_own_address() {
-        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        // Not the [0x22; 32] key: that one is PAY_TO, and a charge whose
+        // payer is also its recipient is refused earlier (issue #466).
+        let facilitator_signer = TestSigner::from_seed([0x77; 32]);
         let params = charge_params(&facilitator_signer.address());
         let request = request_for(&params, &facilitator_signer);
 

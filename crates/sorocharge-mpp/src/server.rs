@@ -261,6 +261,43 @@ mod issue_regression_tests {
     );
     }
 
+    /// Issue #462: push mode tells "not landed yet" (retryable) from
+    /// "failed on chain" (permanent).
+    #[tokio::test]
+    async fn push_mode_tells_not_landed_yet_from_failed() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let expected = charge_request(false);
+        let hash = "ab".repeat(32);
+        let mut credential = credential_for(&expected, Payload::Hash { hash: hash.clone() });
+        credential.challenge.expires = Some(format_rfc3339(now_unix_seconds().saturating_add(60)));
+
+        rpc.set_get_transaction(MockGetTransaction::NotFound);
+        let not_found = server
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
+            .await;
+        assert!(
+            matches!(&not_found, Err(MppError::TransactionNotLandedYet { transaction_hash }) if *transaction_hash == hash),
+            "NOT_FOUND must be TransactionNotLandedYet, got {not_found:?}"
+        );
+
+        rpc.set_get_transaction(MockGetTransaction::Failed);
+        let failed = server
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
+            .await;
+        assert!(
+            matches!(&failed, Err(MppError::VerificationFailed { reason }) if reason.contains("failed on-chain")),
+            "FAILED must be a permanent VerificationFailed, got {failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn pending_settlement_status_reports_confirmed_failed_and_pending() {
         let server_signer = TestSigner::from_seed([0x22; 32]);
@@ -1480,10 +1517,23 @@ impl<'a> MppServer<'a> {
             },
         )
         .await?;
-        if response.status != "SUCCESS" {
-            return Err(MppError::VerificationFailed {
-                reason: format!("transaction status is {}", response.status),
-            });
+        match response.status.as_str() {
+            "SUCCESS" => {}
+            "NOT_FOUND" => {
+                return Err(MppError::TransactionNotLandedYet {
+                    transaction_hash: hash_hex.to_string(),
+                });
+            }
+            "FAILED" => {
+                return Err(MppError::VerificationFailed {
+                    reason: format!("transaction failed on-chain: {hash_hex}"),
+                });
+            }
+            _ => {
+                return Err(MppError::VerificationFailed {
+                    reason: format!("transaction status is {}", response.status),
+                });
+            }
         }
         let envelope = response
             .envelope
@@ -2361,7 +2411,9 @@ mod tests {
     async fn sponsored_pull_rejects_the_servers_own_address() {
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let server_signer = TestSigner::from_seed([0x22; 32]);
+        // Not the [0x22; 32] key: that one is RECIPIENT, and a charge whose
+        // payer is also its recipient is refused earlier (issue #466).
+        let server_signer = TestSigner::from_seed([0x77; 32]);
 
         // An otherwise-valid entry, signed by the server's own key and
         // naming the server's own address as the payer. `verify_entry`

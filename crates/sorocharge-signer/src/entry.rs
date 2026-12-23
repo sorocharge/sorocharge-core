@@ -450,6 +450,9 @@ pub(crate) fn build_charge_entry_with_nonce(
     if params.amount <= 0 {
         return Err(SorochargeError::AmountNonPositive);
     }
+    if params.payer == params.recipient {
+        return Err(SorochargeError::PayerEqualsRecipient);
+    }
     let root_invocation = build_transfer_invocation(params)?;
     let credentials = match credential {
         CredentialKind::Legacy => {
@@ -885,6 +888,41 @@ mod golden_vector_tests {
         assert_eq!(
             actual_bytes, expected_bytes,
             "sorocharge-signer's three-signer Delegated unsigned entry XDR (including delegate sort order) must be byte-identical to @stellar/stellar-sdk 17.2.0's output"
+        );
+    }
+
+    #[test]
+    fn rejects_payer_equals_recipient_for_all_credential_kinds() {
+        let addr: ScAddress = "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
+            .parse()
+            .unwrap();
+        let params = ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1_000,
+            payer: addr.clone(),
+            recipient: addr.clone(),
+            valid_until_ledger: 100,
+        };
+
+        assert_eq!(
+            build_charge_entry_with_nonce(&params, CredentialKind::Legacy, 1),
+            Err(SorochargeError::PayerEqualsRecipient)
+        );
+        assert_eq!(
+            build_charge_entry_with_nonce(&params, CredentialKind::AddressV2, 1),
+            Err(SorochargeError::PayerEqualsRecipient)
+        );
+        assert_eq!(
+            build_charge_entry_with_nonce(
+                &params,
+                CredentialKind::Delegated {
+                    signers: vec![addr]
+                },
+                1
+            ),
+            Err(SorochargeError::PayerEqualsRecipient)
         );
     }
 

@@ -298,8 +298,10 @@ pub fn verify_entry(
     }
 
     let transfer = extract_transfer_args(&xdr_entry.root_invocation)?;
-
-    if transfer.asset_contract != expected.asset_contract {
+    if expected.payer == expected.recipient || transfer.from == transfer.to {
+        return Err(SorochargeError::PayerEqualsRecipient);
+    }
+    if expected.asset_contract != transfer.asset_contract {
         return Err(SorochargeError::AssetMismatch);
     }
     if authorizing_address != expected.payer || transfer.from != expected.payer {
@@ -779,7 +781,9 @@ mod tests {
     fn rejects_wrong_payer() {
         let f = load("legacy_transfer_signed");
         let mut expected = f.expected;
-        expected.payer = "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+        // Neither the fixture's payer nor its recipient: a payer equal to the
+        // recipient is refused as PayerEqualsRecipient first (issue #466).
+        expected.payer = "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI"
             .parse()
             .unwrap();
         let result = verify_entry(
@@ -907,6 +911,20 @@ mod tests {
             Err(SorochargeError::AmountNonPositive),
             "step 7: a non-positive amount in the entry's invocation must return AmountNonPositive"
         );
+    }
+
+    #[test]
+    fn rejects_payer_equals_recipient() {
+        let f = load("legacy_transfer_signed");
+        let mut expected = f.expected.clone();
+        expected.recipient = expected.payer.clone();
+        let result = verify_entry(
+            &f.signed,
+            &expected,
+            f.valid_until_ledger - 1,
+            &f.network_passphrase,
+        );
+        assert_eq!(result, Err(SorochargeError::PayerEqualsRecipient));
     }
 
     #[test]

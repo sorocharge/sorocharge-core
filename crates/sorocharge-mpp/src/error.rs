@@ -120,6 +120,11 @@ pub enum MppError {
     /// charge requests, credentials, and receipts. Using `InvalidChargeRequest`
     /// for all callers was misleading when encoding credentials or receipts.
     EncodingFailed { reason: String },
+    /// A push-mode credential names a transaction the RPC has not seen yet
+    /// (`getTransaction` returned `NOT_FOUND`). The payment may still land:
+    /// retry the same credential shortly instead of asking for a new payment
+    /// (issue #462).
+    TransactionNotLandedYet { transaction_hash: String },
     /// A pull-mode credential's `source` DID does not name the challenge's
     /// network and the account that signed the auth entry. `payer` is the
     /// DID that would have matched. The spec makes `source` optional, so it
@@ -381,6 +386,10 @@ impl fmt::Display for MppError {
                 write!(f, "invalid charge request: {reason}")
             }
             Self::EncodingFailed { reason } => write!(f, "encoding failed: {reason}"),
+            Self::TransactionNotLandedYet { transaction_hash } => write!(
+                f,
+                "transaction {transaction_hash} has not landed yet; retry shortly"
+            ),
             Self::PayerSourceMismatch { source, payer } => write!(
                 f,
                 "credential source {source} does not match the payer {payer}"
@@ -565,7 +574,8 @@ impl MppError {
             | Self::RpcResponseDecodingFailed { .. }
             | Self::RpcFailed { .. }
             | Self::RpcTimeout { .. }
-            | Self::SettlementUnknown { .. } => (
+            | Self::SettlementUnknown { .. }
+            | Self::TransactionNotLandedYet { .. } => (
                 "internal-payment-error",
                 "Internal Payment Error",
                 500,

@@ -121,7 +121,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-deny
-        run: cargo install cargo-deny
+        # Pinned (#485): an exact version, built from its own lockfile.
+        run: cargo install cargo-deny --locked --version 0.22.3
       - name: Run cargo-deny
         run: cargo deny check
 
@@ -269,7 +270,8 @@ jobs:
           workspaces: crates/${{ matrix.crate }}/fuzz
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        # Pinned (#485): an exact version, built from its own lockfile.
+        run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Fuzz ${{ matrix.crate }}::${{ matrix.target }}
         # Run from inside `fuzz/` so its `rust-toolchain.toml` (nightly) is
@@ -312,7 +314,7 @@ jobs:
           workspaces: crates/${{ matrix.crate }}/fuzz
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Replay every target's committed corpus
         # Targets come from `cargo fuzz list`, so a new target is covered
