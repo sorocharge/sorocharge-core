@@ -224,7 +224,21 @@ jobs:
         run: python3 scripts/malware_scan.py
 
       - name: Install ClamAV
-        run: sudo apt-get update -qq && sudo apt-get install -y clamav clamav-freshclam
+        # An apt mirror that stops answering used to hang this step for
+        # hours. Each try is cut off after 4 minutes; after three failed
+        # tries the job fails, so a stuck install never passes the scan.
+        timeout-minutes: 14
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -qq \
+              && sudo timeout 240 apt-get install -y clamav clamav-freshclam; then
+              exit 0
+            fi
+            echo "::warning::ClamAV install attempt $attempt failed; retrying"
+            sleep 10
+          done
+          echo "::error::could not install ClamAV after 3 attempts"
+          exit 1
 
       - name: Update ClamAV signatures
         # Best-effort: ClamAV's mirror infrastructure is a known source of
