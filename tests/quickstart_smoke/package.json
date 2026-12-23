@@ -1,0 +1,12 @@
+{
+  "name": "sorocharge-quickstart-smoke",
+  "private": true,
+  "description": "Prepares a local stellar/quickstart network for the example smoke test in .github/workflows/quickstart-smoke.yml",
+  "type": "module",
+  "scripts": {
+    "setup": "node setup.mjs"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.4.0"
+  }
+}

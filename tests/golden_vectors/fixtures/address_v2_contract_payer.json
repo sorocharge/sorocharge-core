@@ -1,6 +1,6 @@
 {
   "description": "address_v2_contract_payer: an unsigned AddressV2 entry whose payer is a contract (C...) address, with the reference SDK's signing-payload hash",
-  "sdk_version": "17.4.0",
+  "sdk_version": "17.5.0",
   "asset_contract": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
   "payer": "CB3XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XO53XOJMC",
   "recipient": "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N",

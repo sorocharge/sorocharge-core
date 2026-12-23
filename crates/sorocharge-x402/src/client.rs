@@ -8,7 +8,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use stellar_xdr::{Limits, WriteXdr};
 
 use sorocharge_signer::{
-    build_charge_entry, retry_get, sign_entry, ChargeParams, CredentialKind, Signer, SpendingPolicy,
+    build_charge_entry, retry_get, sign_entry, ChargeParams, CredentialKind, LedgerCloseEstimate,
+    LedgerCloseEstimator, Signer, SpendingPolicy,
 };
 
 use crate::error::X402Error;
@@ -163,10 +164,10 @@ fn parse_payment_response(
 /// purely about error reporting.
 const MAX_CAPTURED_BODY_LEN: usize = 2048;
 
-/// The default estimate of a Stellar ledger's close time, used to convert
-/// `maxTimeoutSeconds` into a ledger count when the live network estimate
-/// isn't available. Matches the spec's own fallback.
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
+/// Deadline for the `getLedgers` call that measures the ledger close time
+/// `maxTimeoutSeconds` is converted with. Past it, the spec's 5 s fallback
+/// is used rather than holding up the payment.
+const LEDGER_CLOSE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Safety margin: the x402 client halves the spec's maxTimeoutSeconds
 /// allowance, matching the MPP client's approach. If ledgers close
 /// slower than the 5s default, a full-allowance expiry can fail the
@@ -297,6 +298,9 @@ pub struct X402Client {
     /// [`X402Client::get_with_payment_at_latest_ledger`] to read the
     /// current ledger. Every other call takes the ledger from the caller.
     rpc: Option<stellar_rpc_client::Client>,
+    /// Measures the network's ledger close time through `rpc`, so
+    /// `maxTimeoutSeconds` becomes the right number of ledgers.
+    ledger_close: LedgerCloseEstimator,
 }
 
 impl X402Client {
@@ -336,6 +340,7 @@ impl X402Client {
             // "Spending policy" on `X402Client`.
             policy: SpendingPolicy::deny_all(),
             rpc: None,
+            ledger_close: LedgerCloseEstimator::new(),
         })
     }
 
@@ -530,8 +535,13 @@ impl X402Client {
         }
         // The envelope this client builds has no usable source, sequence or
         // fee, so it is only valid when the facilitator sponsors them.
+        // Of the sponsored entries, pick the one with the lowest amount
+        // (cheapest for the payer). `min_by_key` keeps the first of equal
+        // amounts, so ties follow the server's order. An amount that does not
+        // parse sorts last, and params_from_requirements reports it if chosen.
         let requirements = payable
-            .find(|r| r.extra.are_fees_sponsored)
+            .filter(|r| r.extra.are_fees_sponsored)
+            .min_by_key(|r| r.amount.parse::<i128>().unwrap_or(i128::MAX))
             .cloned()
             .ok_or(X402Error::UnsponsoredFeesUnsupported)?;
         let params = self.params_from_requirements(&requirements, network_passphrase, payer)?;
@@ -552,9 +562,12 @@ impl X402Client {
     ) -> Result<reqwest::Response, X402Error> {
         let mut params =
             self.params_from_requirements(requirements, network_passphrase, signer.address())?;
-        let ledger_timeout = requirements
-            .max_timeout_seconds
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
+        // Half the allowance, in ledgers at the measured close time: see
+        // `X402Client::ledger_close_estimate`.
+        let ledger_timeout = self
+            .ledger_close_estimate(current_ledger)
+            .await
+            .ledgers_within(requirements.max_timeout_seconds)
             .div_ceil(2);
         params.valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
@@ -614,7 +627,10 @@ impl X402Client {
     ///
     /// `current_ledger` is the caller-supplied result of a `getLatestLedger`
     /// RPC call, used to compute the authorization entry's expiration per
-    /// the spec's `currentLedger + ceil(maxTimeoutSeconds / 5)` formula.
+    /// the spec's `currentLedger + ceil(maxTimeoutSeconds /
+    /// estimatedLedgerSeconds)` formula, with half the allowance kept as a
+    /// margin. The ledger close time is measured through the RPC client set
+    /// with `with_rpc`, or taken as the spec's 5 s when there is none.
     /// Fetching it is left to the caller rather than done here so this
     /// method doesn't have to own an RPC client for a single read.
     ///
@@ -663,6 +679,24 @@ impl X402Client {
             url: url.into(),
             headers: HeaderMap::new(),
             body: None,
+        }
+    }
+
+    /// The ledger close time `maxTimeoutSeconds` is converted into ledgers
+    /// with: measured through the configured RPC (cached; see
+    /// [`LedgerCloseEstimator`]), or the spec's 5 s when no RPC is
+    /// configured or the measurement fails. The facilitator re-derives its
+    /// bound from its own measurement, so the payer still keeps only half
+    /// the allowance: the two are taken at different moments, and a shorter
+    /// authorization is also less exposed.
+    async fn ledger_close_estimate(&self, current_ledger: u32) -> LedgerCloseEstimate {
+        match &self.rpc {
+            Some(rpc) => {
+                self.ledger_close
+                    .estimate(rpc, current_ledger, LEDGER_CLOSE_RPC_TIMEOUT)
+                    .await
+            }
+            None => LedgerCloseEstimate::FALLBACK,
         }
     }
 
@@ -787,6 +821,15 @@ impl X402Client {
             })?;
         let payment_required = decode_header_json::<PaymentRequired>(header_value)
             .map_err(|reason| X402Error::InvalidPaymentRequired { reason })?;
+        // This client implements x402 version 2 only (issue #473).
+        if payment_required.x402_version != 2 {
+            return Err(X402Error::InvalidPaymentRequired {
+                reason: format!(
+                    "unsupported x402Version {}: this client implements version 2 only",
+                    payment_required.x402_version
+                ),
+            });
+        }
 
         // Refuse to pay for a resource other than the one requested. This
         // runs before any terms are selected or anything is signed.
@@ -798,9 +841,12 @@ impl X402Client {
             signer.address(),
         )?;
 
-        let ledger_timeout = requirements
-            .max_timeout_seconds
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
+        // Half the allowance, in ledgers at the measured close time: see
+        // `X402Client::ledger_close_estimate`.
+        let ledger_timeout = self
+            .ledger_close_estimate(current_ledger)
+            .await
+            .ledgers_within(requirements.max_timeout_seconds)
             .div_ceil(2);
         params.valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
@@ -2305,5 +2351,154 @@ mod tests {
             0,
             "nothing may be requested without a ledger"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selects_cheapest_accepts_entry_among_matching_ones() {
+        // Build a PaymentRequired with two matching entries at different prices.
+        // The client must pick the cheaper one (amount=1000000), not the first (amount=42000000).
+        let expensive = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "42000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let cheap = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "1000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let required = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: crate::types::ResourceInfo {
+                url: "http://127.0.0.1/resource".to_string(),
+                description: None,
+                mime_type: None,
+            },
+            accepts: vec![expensive, cheap],
+            extensions: serde_json::Map::new(),
+        };
+
+        let resource = MockResource::spawn(required).await;
+        let client = permissive_client();
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await
+            .expect("payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let signature = resource.captured_signature();
+        let bytes = BASE64.decode(signature.trim()).expect("base64-decode");
+        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
+        assert_eq!(
+            payload.accepted.amount, "1000000",
+            "client must pick the cheapest matching entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selects_first_when_multiple_entries_have_equal_amounts() {
+        // Two entries with the same price; the first should be chosen (stable tie-break).
+        let first = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "5000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let second = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "5000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N".to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let required = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: crate::types::ResourceInfo {
+                url: "http://127.0.0.1/resource".to_string(),
+                description: None,
+                mime_type: None,
+            },
+            accepts: vec![first, second],
+            extensions: serde_json::Map::new(),
+        };
+
+        let resource = MockResource::spawn(required).await;
+        let client = permissive_client();
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await
+            .expect("payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let signature = resource.captured_signature();
+        let bytes = BASE64.decode(signature.trim()).expect("base64-decode");
+        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
+        assert_eq!(
+            payload.accepted.pay_to, PAY_TO,
+            "when amounts are equal, the first matching entry must be chosen"
+        );
+    }
+
+    // Issue #473: a PaymentRequired whose x402Version is not 2 is refused
+    // before anything is signed or sent.
+    async fn version_result(version: u32) -> (Result<reqwest::Response, X402Error>, u32) {
+        let mut terms = payment_required("stellar:testnet");
+        terms.x402_version = version;
+        let resource = MockResource::spawn(terms).await;
+        let client = permissive_client();
+        let signer = TestSigner::from_seed([0x55; 32]);
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await;
+        (result, resource.request_count())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_payment_required_with_x402_version_1_or_3() {
+        for version in [1, 3] {
+            let (result, requests) = version_result(version).await;
+            assert!(
+                matches!(result, Err(X402Error::InvalidPaymentRequired { .. })),
+                "expected InvalidPaymentRequired for version {version}, got {result:?}"
+            );
+            assert_eq!(
+                requests, 1,
+                "no paid retry may be sent for version {version}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepts_payment_required_with_x402_version_2() {
+        let (result, requests) = version_result(2).await;
+        assert!(result.is_ok(), "version 2 must succeed, got {result:?}");
+        assert_eq!(requests, 2);
     }
 }

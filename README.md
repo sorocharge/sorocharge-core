@@ -15,13 +15,16 @@ protocol mechanics, integration guides, and the complete API reference.
 ```
 sorocharge-signer   the shared engine: build/sign/verify a SEP-41 transfer
                      authorization entry, for every CAP-71 credential shape
+sorocharge-tx        shared SEP-41 transaction construction and parsing
 sorocharge-x402      x402 protocol v2, "exact" scheme, on Stellar
 sorocharge-mpp       MPP's "stellar" payment method, "charge" intent
 ```
 
-`sorocharge-x402` and `sorocharge-mpp` depend on `sorocharge-signer`;
-`sorocharge-signer` depends on neither of them, and knows nothing about
-either protocol's wire format.
+Both protocol adapters use `sorocharge-signer` for authorization entries and
+the internal `sorocharge-tx` crate for shared transaction construction and
+parsing. Each adapter supplies its own allowed credential kinds;
+`sorocharge-signer` remains independent of both protocols and their wire
+formats.
 
 ## What's implemented
 
@@ -87,14 +90,27 @@ application that explicitly asks `sorocharge-signer` for `AddressV2` or
 
 ## Install
 
-Not yet published to crates.io — depend on the tagged commit directly:
+The crates are **not on crates.io yet**: no version of `sorocharge-signer`,
+`sorocharge-x402` or `sorocharge-mpp` has been published (see
+[#7](https://github.com/sorocharge/sorocharge-core/issues/7), which was
+closed without a publish). Releases now publish from a version tag through
+[`.github/workflows/release.yml`](.github/workflows/release.yml); until the
+first one lands, depend on this repository directly.
+
+The API this README documents (spending policies, `parse_address`, and the
+rest of 0.2.0) is on `main` and not in any tag yet, so depend on `main`. Your
+`Cargo.lock` records the exact commit:
 
 ```toml
 [dependencies]
-sorocharge-signer = { git = "https://github.com/sorocharge/sorocharge-core", tag = "v0.1.0" }
-sorocharge-x402   = { git = "https://github.com/sorocharge/sorocharge-core", tag = "v0.1.0" }   # if you're doing x402
-sorocharge-mpp    = { git = "https://github.com/sorocharge/sorocharge-core", tag = "v0.1.0" }   # if you're doing MPP
+sorocharge-signer = { git = "https://github.com/sorocharge/sorocharge-core", branch = "main" }
+sorocharge-x402   = { git = "https://github.com/sorocharge/sorocharge-core", branch = "main" }   # if you're doing x402
+sorocharge-mpp    = { git = "https://github.com/sorocharge/sorocharge-core", branch = "main" }   # if you're doing MPP
 ```
+
+The latest tagged release is `tag = "v0.1.2"`, which predates that API. Once
+0.2.0 is on crates.io this becomes `cargo add sorocharge-signer` (plus
+`sorocharge-x402` or `sorocharge-mpp`).
 
 ## Quickstart: x402
 
@@ -223,6 +239,10 @@ application already runs. See
 - Neither protocol crate ever emits a delegated-signer
   (`AddressWithDelegates`) credential: x402's `exact` scheme on Stellar
   explicitly forbids it, and MPP's spec doesn't mention it at all.
+- `sorocharge-signer` supports flat CAP-71 delegate lists only. It rejects
+  nested delegates at import, signing, and verification boundaries with
+  `NestedDelegatesUnsupported`; nested signer trees are not treated as flat
+  lists because that would silently omit part of the authorization policy.
 - `sign_entry` and `verify_entry` both take an explicit
   `network_passphrase`: the signature payload is network-bound
   (`sha256(network_passphrase)` is baked into what gets signed), so there
@@ -255,6 +275,7 @@ untrusted network data meets this library:
 | Crate | Target | Boundary |
 |---|---|---|
 | `sorocharge-signer` | `verify_entry` | `SorobanAuthorizationEntry` decode → `SignedEntry::from_xdr` → `verify_entry` |
+| `sorocharge-signer` | `verify_transfer_effects` | base64 `DiagnosticEvent` XDR → `verify_transfer_effects` |
 | `sorocharge-x402` | `parse_payment_transaction` | `TransactionEnvelope` decode → x402's payment parser |
 | `sorocharge-mpp` | `parse_payment_transaction` | `TransactionEnvelope` decode → MPP's payment parser |
 
@@ -273,7 +294,7 @@ file is honored:
 rustup toolchain install nightly
 cargo install cargo-fuzz
 cd crates/sorocharge-signer/fuzz   # or sorocharge-x402/fuzz / sorocharge-mpp/fuzz
-cargo fuzz run verify_entry        # or parse_payment_transaction
+cargo fuzz run verify_entry        # or verify_transfer_effects / parse_payment_transaction
 ```
 
 A bounded run is wired into CI as a nightly job (not on every PR). See each

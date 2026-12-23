@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sorocharge-signer",
+    "crates/sorocharge-tx",
     "crates/sorocharge-x402",
     "crates/sorocharge-mpp",
 ]
@@ -15,20 +16,21 @@ repository = "https://github.com/sorocharge/sorocharge-core"
 
 [workspace.dependencies]
 stellar-xdr = { version = "=30.0.0", features = ["std", "serde", "base64"] }
-stellar-strkey = { version = "=1.0.0" }
+stellar-strkey = { version = "=1.0.1" }
 stellar-rpc-client = { version = "=30.0.0" }
 ed25519-dalek = { version = "=3.0.0" }
-getrandom = { version = "=0.4.3" }
+getrandom = { version = "=0.4.4" }
 sha2 = { version = "=0.11.3" }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 base64 = { version = "=0.23.1" }
-tokio = { version = "=1.54.1" }
-serde_jcs = { version = "=0.4.0" }
+tokio = { version = "=1.54.2" }
+serde_jcs = { version = "=1.0.0" }
 axum = { version = "=0.8.9" }
 jiff = { version = "=1.1.1" }
-chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+log = { version = "=0.4.34" }
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 
 # CLAUDE.md §4/§8 forbid unwrap()/expect() outside #[cfg(test)]; a panic,
 # an unreachable!() or an unchecked index is the same failure (a crash on input

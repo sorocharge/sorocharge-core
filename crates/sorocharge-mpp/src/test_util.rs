@@ -17,47 +17,19 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use serde_json::{json, Value};
-use sorocharge_signer::{Address, Signer, SorochargeError};
+use sorocharge_signer::{Address, Ed25519Signer, Signer, SorochargeError};
 use stellar_xdr::{
-    AccountEntry, AccountId, LedgerEntryData, Limits, PublicKey, ScAddress, SequenceNumber,
-    SorobanTransactionData, TransactionEnvelope, Uint256, WriteXdr,
+    AccountEntry, LedgerEntryData, Limits, SequenceNumber, SorobanTransactionData,
+    TransactionEnvelope, WriteXdr,
 };
 
 use crate::header::{build_www_authenticate_header, decode_base64url_json, encode_base64url_jcs};
 use crate::types::{ChargeRequest, Credential};
 
-/// A deterministic ed25519 signer whose reported address is derived from its
-/// own key, so entries it signs verify against the address it claims.
-pub(crate) struct TestSigner {
-    signing_key: SigningKey,
-    address: Address,
-}
-
-impl TestSigner {
-    pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
-        let signing_key = SigningKey::from_bytes(&seed);
-        let public_key = signing_key.verifying_key().to_bytes();
-        let address = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-            public_key,
-        ))));
-        Self {
-            signing_key,
-            address,
-        }
-    }
-}
-
-impl Signer for TestSigner {
-    fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-        Ok(self.signing_key.sign(preimage).to_bytes())
-    }
-
-    fn address(&self) -> Address {
-        self.address.clone()
-    }
-}
+/// A deterministic signer for tests, using the library's own in-memory
+/// ed25519 implementation instead of a hand-rolled key-to-address twin.
+pub(crate) type TestSigner = Ed25519Signer;
 
 /// A signer that always fails to sign, used for testing error paths.
 pub(crate) struct FailingSigner {
@@ -112,6 +84,8 @@ pub(crate) enum MockGetTransaction {
     Failed,
     /// A successful response whose transaction is still pending.
     Pending,
+    /// A successful response for a transaction the RPC has not seen.
+    NotFound,
     /// A successful response reporting a confirmed transaction without its envelope.
     Confirmed,
     /// A successful response containing a confirmed transaction envelope.
@@ -129,6 +103,9 @@ pub(crate) struct MockRpcState {
     method_delay: Mutex<Option<(String, Duration)>>,
     send_transaction_status: Mutex<Option<String>>,
     submitted_transactions: Mutex<Vec<String>>,
+    /// The average close time `getLedgers` reports, in milliseconds. `None`
+    /// leaves `getLedgers` unimplemented, so callers fall back to 5 s.
+    ledger_close_millis: Mutex<Option<u64>>,
 }
 
 impl MockRpc {
@@ -146,6 +123,7 @@ impl MockRpc {
             method_delay: Mutex::new(None),
             send_transaction_status: Mutex::new(None),
             submitted_transactions: Mutex::new(Vec::new()),
+            ledger_close_millis: Mutex::new(None),
         });
         let router = Router::new()
             .route("/", post(handle_rpc))
@@ -193,6 +171,16 @@ impl MockRpc {
             .lock()
             .expect("submitted transactions lock")
             .clone()
+    }
+
+    /// Makes `getLedgers` answer as a network whose ledgers close every
+    /// `millis` milliseconds on average.
+    pub(crate) fn set_ledger_close_millis(&self, millis: u64) {
+        *self
+            .state
+            .ledger_close_millis
+            .lock()
+            .expect("ledger close lock") = Some(millis);
     }
 
     /// Delays the named RPC method, allowing callers' deadlines to be tested.
@@ -275,6 +263,11 @@ async fn handle_rpc(
                     "latestLedger": state.latest_ledger,
                     "latestLedgerCloseTime": state.latest_ledger_close_time,
                 }),
+                Some(MockGetTransaction::NotFound) => json!({
+                    "status": "NOT_FOUND",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
+                }),
                 Some(MockGetTransaction::Pending) => json!({
                     "status": "PENDING",
                     "latestLedger": state.latest_ledger,
@@ -343,6 +336,43 @@ async fn handle_rpc(
                 "events": events,
             })
         }
+        "getLedgers"
+            if state
+                .ledger_close_millis
+                .lock()
+                .expect("ledger close lock")
+                .is_some() =>
+        {
+            let millis = state
+                .ledger_close_millis
+                .lock()
+                .expect("ledger close lock")
+                .unwrap_or_default();
+            let start = request
+                .get("params")
+                .and_then(|params| params.get("startLedger"))
+                .and_then(Value::as_u64)
+                .and_then(|start| u32::try_from(start).ok())
+                .expect("getLedgers startLedger");
+            let latest_close: i64 = 1_700_000_000;
+            let span = u64::from(state.latest_ledger.saturating_sub(start));
+            let first_close =
+                latest_close - i64::try_from(span * millis / 1_000).expect("close time fits");
+            json!({
+                "latestLedger": state.latest_ledger,
+                "latestLedgerCloseTime": latest_close.to_string(),
+                "oldestLedger": 1,
+                "oldestLedgerCloseTime": 0,
+                "cursor": start.to_string(),
+                "ledgers": [{
+                    "hash": "00".repeat(32),
+                    "sequence": start,
+                    "ledgerCloseTime": first_close.to_string(),
+                    "headerXdr": "",
+                    "metadataXdr": "",
+                }],
+            })
+        }
         other => json!({
             "error": { "code": -32601, "message": format!("mock RPC has no method {other}") }
         }),
@@ -389,10 +419,47 @@ impl MockResource {
         paid_headers: HeaderMap,
         paid_body: String,
     ) -> Self {
+        Self::spawn_full(
+            charge,
+            expires,
+            paid_status,
+            paid_headers,
+            paid_body,
+            // The mock serves on 127.0.0.1, so this realm names its host.
+            "127.0.0.1",
+        )
+        .await
+    }
+
+    /// A mock whose challenge carries `realm` instead of its own host.
+    pub(crate) async fn spawn_with_realm(
+        charge: ChargeRequest,
+        expires: Option<String>,
+        realm: &str,
+    ) -> Self {
+        Self::spawn_full(
+            charge,
+            expires,
+            StatusCode::OK,
+            HeaderMap::new(),
+            "paid resource body\n".to_string(),
+            realm,
+        )
+        .await
+    }
+
+    async fn spawn_full(
+        charge: ChargeRequest,
+        expires: Option<String>,
+        paid_status: StatusCode,
+        paid_headers: HeaderMap,
+        paid_body: String,
+        realm: &str,
+    ) -> Self {
         let state = Arc::new(MockResourceState {
             charge,
             id: "test-challenge".to_string(),
-            realm: "test.example".to_string(),
+            realm: realm.to_string(),
             expires,
             paid_status,
             paid_headers,

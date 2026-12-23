@@ -6,7 +6,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
-    build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind, Signer,
+    build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind,
+    LedgerCloseEstimator, Signer,
 };
 use stellar_xdr::{
     AccountId, Limits, PublicKey, ReadXdr, ScAddress, SorobanTransactionData, WriteXdr,
@@ -20,7 +21,6 @@ use crate::time::{now_unix_seconds, parse_rfc3339};
 use crate::tx::{build_sponsored_envelope, build_unsponsored_transaction, sign_transaction};
 use crate::types::{Challenge, ChargeRequest, Credential, Payload, Receipt};
 
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_CHALLENGE_EXPIRY_SECONDS: i64 = 300;
 const SETTLEMENT_FEE_BUFFER_STROOPS: i64 = 100;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -172,6 +172,25 @@ async fn parse_success_response(response: reqwest::Response) -> Result<MppRespon
     }
 }
 
+/// Whether a challenge's `realm` names the host of `url`: as a bare host
+/// (`api.example.com`, optionally with `:port` or a path) or as a URL whose
+/// host it is. Hosts compare without regard to case; ports are ignored.
+fn realm_names_host(realm: &str, url: &str) -> bool {
+    let Some(request_host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    let realm_host = match reqwest::Url::parse(realm) {
+        Ok(parsed) if parsed.has_host() => parsed.host_str().map(str::to_ascii_lowercase),
+        _ => reqwest::Url::parse(&format!("http://{realm}"))
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase)),
+    };
+    realm_host.is_some_and(|host| host == request_host)
+}
+
 /// The MPP payer client. Owns a Stellar RPC client because, unlike x402,
 /// the unsponsored flow needs the payer's own account sequence number and a
 /// fee/resource-data simulation before it can build a fully-signed
@@ -182,6 +201,12 @@ pub struct MppClient<'a> {
     rpc: &'a stellar_rpc_client::Client,
     config: MppClientConfig,
     rpc_timeout: std::time::Duration,
+    /// Realms accepted whatever host the request went to (issue #480).
+    /// Empty by default: a challenge's realm must name the requested host.
+    allowed_realms: std::collections::HashSet<String>,
+    /// Measures how long the network's ledgers actually take to close, so
+    /// an expiry in seconds becomes the right number of ledgers.
+    ledger_close: LedgerCloseEstimator,
 }
 
 impl<'a> MppClient<'a> {
@@ -204,7 +229,7 @@ impl<'a> MppClient<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`MppError::HttpRequestFailed`] if the underlying HTTP
+    /// Returns [`MppError::HttpClientBuildFailed`] if the underlying HTTP
     /// client fails to construct.
     pub fn new(
         rpc: &'a stellar_rpc_client::Client,
@@ -228,7 +253,7 @@ impl<'a> MppClient<'a> {
             .timeout(request_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| MppError::HttpRequestFailed {
+            .map_err(|e| MppError::HttpClientBuildFailed {
                 reason: e.to_string(),
             })?;
         Ok(Self {
@@ -236,6 +261,8 @@ impl<'a> MppClient<'a> {
             rpc,
             config,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            allowed_realms: std::collections::HashSet::new(),
+            ledger_close: LedgerCloseEstimator::new(),
         })
     }
 
@@ -246,6 +273,23 @@ impl<'a> MppClient<'a> {
     #[must_use]
     pub fn with_rpc_timeout(mut self, rpc_timeout: std::time::Duration) -> Self {
         self.rpc_timeout = rpc_timeout;
+        self
+    }
+
+    /// Accepts challenges whose `realm` is one of `realms`, even when it does
+    /// not name the host the request went to.
+    ///
+    /// By default a challenge is refused unless its realm names the requested
+    /// host, either as a bare host (`api.example.com`, optionally with a
+    /// port) or as a URL whose host it is (issue #480). Use this when a
+    /// trusted payment host answers for resources on another host. Each
+    /// entry is compared exactly against the challenge's realm.
+    #[must_use]
+    pub fn with_allowed_realms(
+        mut self,
+        realms: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_realms = realms.into_iter().map(Into::into).collect();
         self
     }
 
@@ -260,29 +304,13 @@ impl<'a> MppClient<'a> {
     ///
     /// ```rust
     /// use std::time::Duration;
-    /// use ed25519_dalek::{Signer as DalekSigner, SigningKey};
     /// use sorocharge_mpp::MppClient;
-    /// use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    ///
-    /// struct LocalSigner(SigningKey);
-    ///
-    /// impl Signer for LocalSigner {
-    ///     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    ///         Ok(self.0.sign(preimage).to_bytes())
-    ///     }
-    ///
-    ///     fn address(&self) -> Address {
-    ///         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    ///             self.0.verifying_key().to_bytes(),
-    ///         ))))
-    ///     }
-    /// }
+    /// use sorocharge_signer::Ed25519Signer;
     ///
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let (resource_url, rpc_url) = mock_services()?;
-    /// let signer = LocalSigner(SigningKey::from_bytes(&[0x11; 32]));
+    /// let signer = Ed25519Signer::from_seed([0x11; 32]);
     /// let rpc = stellar_rpc_client::Client::new(&rpc_url)?;
     /// let client = MppClient::new(&rpc, Duration::from_secs(30))?;
     ///
@@ -322,7 +350,7 @@ impl<'a> MppClient<'a> {
     /// #         .encode(serde_json::to_vec(&charge)?);
     /// #     let expires = "2099-01-01T00:00:00Z";
     /// #     let challenge = format!(
-    /// #         "Payment id=\"example\", realm=\"api.example.com\", method=\"stellar\", \
+    /// #         "Payment id=\"example\", realm=\"127.0.0.1\", method=\"stellar\", \
     /// #          intent=\"charge\", request=\"{request}\", expires=\"{expires}\""
     /// #     );
     /// #
@@ -475,15 +503,10 @@ impl<'a> MppClient<'a> {
         if first.status() == reqwest::StatusCode::OK {
             return parse_success_response(first).await;
         }
-        if first.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
-            // Protocol-level 402: continue with challenge handling below.
-        } else if first.status().is_server_error() {
-            // Transient 5xx: retry_get already handled backoff; if we're here,
-            // retries were exhausted.
-            return Err(MppError::UnexpectedStatus {
-                status: first.status().as_u16(),
-            });
-        } else {
+        // Only a 402 starts the payment flow. Any other status is an error,
+        // including 5xx: retry_get retries transport failures only and returns
+        // every HTTP response as is.
+        if first.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
             return Err(MppError::UnexpectedStatus {
                 status: first.status().as_u16(),
             });
@@ -510,6 +533,13 @@ impl<'a> MppClient<'a> {
                 reason: "missing \"realm\"".to_string(),
             })?
             .clone();
+        // A challenge may only ask for payment on behalf of the host that
+        // was asked (issue #480), so a server cannot claim another realm.
+        if !self.allowed_realms.contains(&realm) && !realm_names_host(&realm, url) {
+            return Err(MppError::InvalidChallenge {
+                reason: format!("realm \"{realm}\" does not name the host of \"{url}\""),
+            });
+        }
         let method = params
             .get("method")
             .ok_or_else(|| MppError::InvalidChallenge {
@@ -573,17 +603,21 @@ impl<'a> MppClient<'a> {
         .await?
         .sequence;
         let seconds_until_expiry = expires_at.saturating_sub(now);
-        // Half the spec's allowance. The server re-derives its bound from its own
-        // clock and the live ledger; if ledgers close slower than the 5s default,
-        // a full-allowance expiry fails that check. The margin keeps the
-        // expiry inside the bound (and shorter, so less exposed) at the cost of
-        // a shorter authorization window.
-        let ledger_timeout = seconds_until_expiry
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
+        // The server converts the same seconds into ledgers with the live
+        // close time it measures, so the client measures too (falling back
+        // to the spec's 5s if it cannot). Half the allowance is still kept
+        // as a margin: the two measurements are taken at different moments,
+        // and a shorter window is also less exposed.
+        let ledger_close = self
+            .ledger_close
+            .estimate(self.rpc, current_ledger, self.rpc_timeout)
+            .await;
+        let ledger_timeout = ledger_close
+            .ledgers_within(seconds_until_expiry)
             .div_ceil(2);
         let valid_until_ledger =
-            // ledger_timeout is the result of dividing seconds_until_expiry by 10
-            // (5 estimated ledger seconds * 2 margin). The result should fit in
+            // ledger_timeout is half of seconds_until_expiry in ledgers at the
+            // measured close time (at least 2s each). The result should fit in
             // u32 for any reasonable expiry, but we defensively cap at u32::MAX
             // rather than error out, since the downstream verify_entry check
             // against valid_until_ledger will catch any genuine overflow.
@@ -698,14 +732,8 @@ impl<'a> MppClient<'a> {
             }
             let fee = i64::try_from(simulation.min_resource_fee)
                 .unwrap_or(i64::MAX)
-                // simulation.min_resource_fee is u64; i64::MAX is 9.2e18 while
-                // u64::MAX is 1.8e19, so the conversion can lose the top bit.
-                // However, realistic Stellar resource fees are always orders of
-                // magnitude below this ceiling. The unwrap_or(i64::MAX) ensures we
-                // never silently saturate to a wrong value; instead we get i64::MAX
-                // which will then fail the fee > ceiling check (since 2^63-1 > 50_000),
-                // causing the settlement to be refused rather than submitting a
-                // transaction with a spuriously high fee.
+                // min_resource_fee is u64; a value too large for i64 saturates to
+                // i64::MAX before the buffer is added.
                 .saturating_add(SETTLEMENT_FEE_BUFFER_STROOPS);
             // Enforce a ceiling on the total fee the client will sign.
             // This prevents a buggy or malicious server from inflating the
@@ -729,13 +757,12 @@ impl<'a> MppClient<'a> {
                 &signed,
                 payer_account_id,
                 next_seq,
-                u32::try_from(fee).unwrap_or(u32::MAX), // fee is i64 from the simulation + buffer. u32::MAX is 4.3e9
-                // stroops (~0.039 XLM). Real Stellar fees are typically
-                // < 10_000 stroops. unwrap_or(u32::MAX) ensures we never silently
-                // saturate a fee that's genuinely too high; the fee check above
-                // will already have refused such cases. If fee somehow exceeds
-                // u32::MAX (extremely unlikely), the transaction won't be
-                // submitted with a maximal fee rather than erroring out of band.
+                // `fee` has already passed the FeeExceedsCeiling check above
+                // (issue #433). If it still does not fit in u32 (possible only
+                // with a configured ceiling above u32::MAX), it is clamped to
+                // u32::MAX (4,294,967,295 stroops, about 429.5 XLM) and the payer
+                // signs a transaction with that fee; no error is returned.
+                u32::try_from(fee).unwrap_or(u32::MAX),
                 soroban_data,
                 max_time_unix,
             )?;
@@ -948,7 +975,7 @@ mod tests {
         let request_b64 =
             crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
         let challenge = HeaderValue::from_str(&format!(
-            "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+            "Payment id=\"test\", realm=\"127.0.0.1\", method=\"stellar\", \
              intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", digest=\"{EXPECTED_DIGEST}\"",
             expires_in(300)
         ))
@@ -1027,7 +1054,7 @@ mod tests {
         let request_b64 =
             crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
         let challenge = HeaderValue::from_str(&format!(
-            "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+            "Payment id=\"test\", realm=\"127.0.0.1\", method=\"stellar\", \
              intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", \
              digest=\"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:\"",
             expires_in(300)
@@ -1128,7 +1155,7 @@ mod tests {
             let request_b64 =
                 crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
             let challenge = HeaderValue::from_str(&format!(
-                "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+                "Payment id=\"test\", realm=\"127.0.0.1\", method=\"stellar\", \
                  intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", header=\"{header_name}\"",
                 expires_in(300)
             ))
@@ -1174,6 +1201,52 @@ mod tests {
         }
     }
 
+    /// The signed entry's expiry ledger, read back from the credential.
+    fn signature_expiration_ledger(envelope: &TransactionEnvelope) -> u32 {
+        let TransactionEnvelope::Tx(v1) = envelope else {
+            panic!("expected a v1 envelope");
+        };
+        let stellar_xdr::OperationBody::InvokeHostFunction(op) = &v1.tx.operations[0].body else {
+            panic!("expected an invokeHostFunction operation");
+        };
+        match &op.auth[0].credentials {
+            stellar_xdr::SorobanCredentials::Address(credentials) => {
+                credentials.signature_expiration_ledger
+            }
+            other => panic!("expected legacy address credentials, got {other:?}"),
+        }
+    }
+
+    /// The challenge's remaining 300 seconds become ledgers at the close
+    /// time the client measures — half of `ceil(300 s / close time)`, the
+    /// client's margin — and at the spec's 5 s when `getLedgers` fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiry_is_sized_from_the_measured_ledger_close_time() {
+        let cases: [(&str, Option<u64>, u32); 3] = [
+            ("slow network (10 s ledgers)", Some(10_000), 15),
+            ("fast network (2.5 s ledgers)", Some(2_500), 60),
+            ("getLedgers unavailable: 5 s fallback", None, 30),
+        ];
+        for (name, close_millis, want_offset) in cases {
+            let resource = MockResource::spawn(charge_request(true), Some(expires_in(300))).await;
+            let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+            if let Some(millis) = close_millis {
+                rpc.set_ledger_close_millis(millis);
+            }
+            let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+            let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+            let signer = TestSigner::from_seed([0x44; 32]);
+
+            client
+                .get_with_payment(&resource.url, &signer, NETWORK)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: payment flow: {e:?}"));
+            let expiration =
+                signature_expiration_ledger(&transaction_from(&resource.captured_credential()));
+            assert_eq!(expiration, CURRENT_LEDGER + want_offset, "{name}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sponsored_flow_builds_a_placeholder_source_transaction() {
         let resource = MockResource::spawn(charge_request(true), Some(expires_in(300))).await;
@@ -1200,8 +1273,9 @@ mod tests {
         );
         assert_eq!(v1.tx.seq_num.0, 1);
         assert_eq!(v1.tx.fee, 0);
-        // The sponsored path never needs the payer's account or a simulation.
-        assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
+        // The sponsored path never needs the payer's account or a simulation;
+        // it only measures the ledger close time to size the expiry.
+        assert_eq!(rpc.methods(), vec!["getLatestLedger", "getLedgers"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1424,7 +1498,12 @@ mod tests {
 
         assert_eq!(
             rpc.methods(),
-            vec!["getLatestLedger", "getLedgerEntries", "simulateTransaction"]
+            vec![
+                "getLatestLedger",
+                "getLedgers",
+                "getLedgerEntries",
+                "simulateTransaction"
+            ]
         );
     }
 
@@ -1458,6 +1537,7 @@ mod tests {
             rpc.methods(),
             vec![
                 "getLatestLedger",
+                "getLedgers",
                 "getLedgerEntries",
                 "simulateTransaction",
                 "sendTransaction",
@@ -1479,7 +1559,7 @@ mod tests {
         // Build a challenge header with the invalid request field
         let challenge_header = crate::header::build_www_authenticate_header(
             "test-challenge",
-            "test.example",
+            "127.0.0.1",
             &invalid_request_b64,
             Some(&expires_in(300)),
         )
@@ -1550,6 +1630,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_error_status_is_returned_without_retrying() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_hits = hits.clone();
+        let mock_router = axum::Router::new().route(
+            "/resource",
+            axum::routing::get(move || {
+                route_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+        let url = format!("http://{addr}/resource");
+
+        let result = client.get_with_payment(&url, &signer, NETWORK).await;
+
+        assert!(
+            matches!(result, Err(MppError::UnexpectedStatus { status }) if status == 503),
+            "expected UnexpectedStatus with status 503, got {result:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn missing_challenge_header_returns_error() {
         // Test that a 402 response with no WWW-Authenticate header returns MissingChallenge
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
@@ -1603,7 +1715,7 @@ mod tests {
             .unwrap(),
         );
         let challenge_header = format!(
-            "Payment id=\"test-challenge\", realm=\"test.example\", intent=\"charge\", request=\"{request_b64}\""
+            "Payment id=\"test-challenge\", realm=\"127.0.0.1\", intent=\"charge\", request=\"{request_b64}\""
         );
 
         // Create a mock server that returns this malformed challenge
@@ -1666,7 +1778,7 @@ mod tests {
             .unwrap(),
         );
         let challenge_header = format!(
-            "Payment id=\"test-challenge\", realm=\"test.example\", method=\"example\", intent=\"charge\", request=\"{request_b64}\""
+            "Payment id=\"test-challenge\", realm=\"127.0.0.1\", method=\"example\", intent=\"charge\", request=\"{request_b64}\""
         );
 
         // Create a mock server that returns this challenge
@@ -1702,6 +1814,26 @@ mod tests {
         assert!(
             matches!(result, Err(MppError::UnsupportedMethod { ref method }) if method == "example"),
             "expected UnsupportedMethod with method 'example', got {result:?}"
+        );
+    }
+
+    /// `MppClient::new` must report a build failure as `HttpClientBuildFailed`,
+    /// not `HttpRequestFailed`. The two failures are distinct: a build failure
+    /// means no request can ever be made; a request failure means one specific
+    /// attempt failed. Callers that retry on `HttpRequestFailed` would loop
+    /// forever if the client cannot be built.
+    ///
+    /// We cannot induce a real `reqwest::Client::builder().build()` failure in a
+    /// test without controlling TLS backends, so we verify the happy path instead
+    /// — the constructor succeeds and returns `Ok` with a valid client.
+    #[test]
+    fn new_succeeds_with_valid_timeout() {
+        let rpc_url = "https://soroban-testnet.stellar.org";
+        let rpc = stellar_rpc_client::Client::new(rpc_url).expect("rpc client");
+        let result = MppClient::new(&rpc, Duration::from_secs(30));
+        assert!(
+            result.is_ok(),
+            "MppClient::new should succeed with a valid timeout"
         );
     }
 
@@ -1797,7 +1929,7 @@ mod tests {
         let request_b64 = crate::header::encode_base64url_jcs(&charge_request).unwrap();
         let challenge_header = crate::header::build_www_authenticate_header(
             "test-challenge",
-            "test.example",
+            "127.0.0.1",
             &request_b64,
             Some(&expires_in(300)),
         )
@@ -1837,5 +1969,136 @@ mod tests {
             matches!(result, Err(MppError::UnsupportedNetwork { ref network }) if network == unknown_network),
             "expected UnsupportedNetwork with network '{unknown_network}', got {result:?}"
         );
+    }
+
+    /// Issue #500: a challenge whose `amount` is "0" must be rejected as
+    /// `InvalidChargeRequest` before any signing or RPC call, consistent with
+    /// x402's `filter(|amount| *amount > 0)` guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_amount_challenge_is_rejected_as_invalid_charge_request() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let zero_charge = ChargeRequest {
+            amount: "0".to_string(),
+            currency: ASSET_CONTRACT.to_string(),
+            recipient: RECIPIENT.to_string(),
+            description: None,
+            external_id: None,
+            method_details: MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer: true,
+            },
+        };
+        let resource = MockResource::spawn(zero_charge, Some(expires_in(300))).await;
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::InvalidChargeRequest { ref reason }) if reason.contains("positive")),
+            "expected InvalidChargeRequest for amount=0, got {result:?}"
+        );
+        // getLatestLedger and the ledger-close estimate (getLedgers, #395)
+        // run before amount validation; no signing or simulation follows.
+        assert_eq!(rpc.methods(), vec!["getLatestLedger", "getLedgers"]);
+    }
+
+    /// Issue #500: a challenge whose `amount` is "-1" must be rejected as
+    /// `InvalidChargeRequest`, consistent with the zero case above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negative_amount_challenge_is_rejected_as_invalid_charge_request() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let negative_charge = ChargeRequest {
+            amount: "-1".to_string(),
+            currency: ASSET_CONTRACT.to_string(),
+            recipient: RECIPIENT.to_string(),
+            description: None,
+            external_id: None,
+            method_details: MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer: true,
+            },
+        };
+        let resource = MockResource::spawn(negative_charge, Some(expires_in(300))).await;
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::InvalidChargeRequest { ref reason }) if reason.contains("positive")),
+            "expected InvalidChargeRequest for amount=-1, got {result:?}"
+        );
+        assert_eq!(rpc.methods(), vec!["getLatestLedger", "getLedgers"]);
+    }
+
+    // Issue #480: a challenge's realm must name the host that was requested.
+    #[test]
+    fn realm_names_host_accepts_bare_hosts_and_urls_for_the_requested_host() {
+        let url = "https://api.example.com/resource";
+        for realm in [
+            "api.example.com",
+            "API.example.com",
+            "api.example.com:8443",
+            "https://api.example.com",
+            "https://api.example.com/payments",
+        ] {
+            assert!(realm_names_host(realm, url), "{realm} should name {url}");
+        }
+    }
+
+    #[test]
+    fn realm_names_host_refuses_other_hosts() {
+        let url = "https://api.example.com/resource";
+        for realm in [
+            "pay.other.example",
+            "https://pay.other.example",
+            "example.com",
+            "api.example.com.evil.example",
+            "",
+        ] {
+            assert!(
+                !realm_names_host(realm, url),
+                "{realm:?} must not name {url}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_challenge_for_another_realm_is_refused_unless_allowed() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+        let resource = MockResource::spawn_with_realm(
+            charge_request(true),
+            Some(expires_in(300)),
+            "pay.other.example",
+        )
+        .await;
+
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let refused = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+        assert!(
+            matches!(&refused, Err(MppError::InvalidChallenge { reason }) if reason.contains("realm")),
+            "a foreign realm must be refused before signing, got {refused:?}"
+        );
+
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5))
+            .expect("client")
+            .with_allowed_realms(["pay.other.example"]);
+        let paid = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+        assert!(paid.is_ok(), "an allowed realm must be paid, got {paid:?}");
     }
 }

@@ -14,6 +14,10 @@ default = []
 # Enables the shared HTTP retry helper (`retry_get`), which needs reqwest and
 # tokio. Off by default so the signing engine builds for wasm32-unknown-unknown.
 http = ["dep:reqwest", "dep:tokio"]
+# Enables the shared ledger close-time measurement (`estimate_ledger_close`,
+# `LedgerCloseEstimator`), which reads `getLedgers` from a Stellar RPC and
+# logs a warning through the `log` facade when it has to fall back to 5s.
+rpc = ["http", "dep:stellar-rpc-client", "dep:log"]
 
 [dependencies]
 stellar-xdr = { workspace = true }
@@ -26,10 +30,17 @@ sha2 = { workspace = true }
 serde = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["rustls"], optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"], optional = true }
+stellar-rpc-client = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 stellar-rpc-client = { workspace = true }
+# test-util provides tokio's paused clock (start_paused / time::advance),
+# used by the retry_get backoff test to assert total sleep without waiting
+# in real time. Dev-only: it never reaches the shipped library build.
+tokio = { workspace = true, features = ["test-util", "macros", "time"] }
+proptest = { version = "=1.12.0" }
 
 [[example]]
 name = "check_live_event_shape"

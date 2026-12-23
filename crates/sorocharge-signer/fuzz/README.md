@@ -1,11 +1,19 @@
 # Fuzzing `sorocharge-signer`
 
 This directory holds the [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz)
-harness for `sorocharge-signer`'s untrusted-XDR boundary: arbitrary bytes are
-decoded as a `SorobanAuthorizationEntry` and fed through
-`SignedEntry::from_xdr` and `verify_entry`. The contract under test is only
-that this never panics — a malformed entry must come back as a typed
-`SorochargeError`, never as a crash in the process that embeds the library.
+harness for `sorocharge-signer`'s untrusted-input boundaries:
+
+- `verify_entry` — arbitrary bytes are decoded as a `SorobanAuthorizationEntry`
+  and fed through `SignedEntry::from_xdr` and `verify_entry`.
+- `verify_transfer_effects` — arbitrary event-string vectors and addresses are
+  fed into `verify_transfer_effects`, which decodes base64 `DiagnosticEvent`
+  XDR from an RPC simulation response. Inputs shaped like the committed
+  `sac_*_events.json` fixtures use their own fields; any other bytes derive
+  arbitrary addresses, an amount and event strings.
+
+The contract under test is only that these never panic — malformed input
+must come back as a typed `SorochargeError`, never as a crash in the process
+that embeds the library.
 
 ## Toolchain
 
@@ -26,6 +34,7 @@ cargo install cargo-fuzz                # once
 cd crates/sorocharge-signer/fuzz
 cargo fuzz run verify_entry             # runs until it finds a crash (Ctrl-C to stop)
 cargo fuzz run verify_entry -- -max_total_time=60   # bounded 60-second run
+cargo fuzz run verify_transfer_effects -- -max_total_time=60
 ```
 
 A crash is written to `fuzz/artifacts/verify_entry/` (i.e.
@@ -42,6 +51,11 @@ from `tests/golden_vectors/fixtures/` — each file is the raw XDR bytes of the
 fixture's `unsigned_entry_xdr_base64` / `signed_entry_xdr_base64`, so the
 fuzzer starts from entries the reference SDK actually produced (including the
 one valid, signed entry that reaches full signature verification).
+
+`fuzz/corpus/verify_transfer_effects/` contains verbatim copies of the three
+committed `sac_*_events.json` fixtures (`sac_native_transfer_events.json`,
+`sac_issuer_mint_events.json`, `sac_issuer_burn_events.json`), so the fuzzer
+starts from real testnet SAC transfer/mint/burn events.
 
 To extend the corpus:
 

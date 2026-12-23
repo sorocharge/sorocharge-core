@@ -25,10 +25,17 @@ pub struct MppResponseSnapshot {
 pub enum MppError {
     /// The underlying HTTP request itself failed.
     ///
-    /// Returned when the initial or paid HTTP request fails to send, or when
-    /// `MppClient::new` cannot construct its underlying `reqwest` client.
-    /// GET convenience requests also retain their bounded retry behavior.
+    /// Audited return sites, all in `client.rs`: `retry_get`, when every
+    /// attempt of the initial `GET` fails at the transport level (`reason`
+    /// names the last attempt), and the paid retry in `get_with_payment`,
+    /// when that request fails to send.
     HttpRequestFailed { reason: String },
+    /// The HTTP client could not be constructed (e.g. a TLS backend problem).
+    ///
+    /// Returned by `MppClient::new` when `reqwest::Client::builder().build()`
+    /// fails. A build failure is not a failed request — the client does not
+    /// exist yet — so retrying on `HttpRequestFailed` would loop forever.
+    HttpClientBuildFailed { reason: String },
     /// The initial, unpaid request responded with neither `402` nor `200`.
     ///
     /// A signed credential has not yet been built or sent when this is
@@ -104,10 +111,25 @@ pub enum MppError {
     /// The challenge's `request` field did not base64url-decode to valid
     /// charge-request JSON.
     ///
-    /// Returned by `encode_base64url_jcs` in `header.rs` (when JCS serialization
-    /// fails) and by client challenge-parsing logic when the `request` parameter
+    /// Returned by client challenge-parsing logic when the `request` parameter
     /// fails to decode or deserialize. Audited for issue #294; no mismatch found.
     InvalidChargeRequest { reason: String },
+    /// JCS serialization failed when encoding a value to base64url.
+    ///
+    /// Returned by `encode_base64url_jcs` in `header.rs` for any caller:
+    /// charge requests, credentials, and receipts. Using `InvalidChargeRequest`
+    /// for all callers was misleading when encoding credentials or receipts.
+    EncodingFailed { reason: String },
+    /// A push-mode credential names a transaction the RPC has not seen yet
+    /// (`getTransaction` returned `NOT_FOUND`). The payment may still land:
+    /// retry the same credential shortly instead of asking for a new payment
+    /// (issue #462).
+    TransactionNotLandedYet { transaction_hash: String },
+    /// A pull-mode credential's `source` DID does not name the challenge's
+    /// network and the account that signed the auth entry. `payer` is the
+    /// DID that would have matched. The spec makes `source` optional, so it
+    /// is only checked when present (issue #460).
+    PayerSourceMismatch { source: String, payer: String },
     /// A network identifier this crate does not have a CAIP-2 mapping for.
     ///
     /// Returned by `caip2_for_passphrase` in `network.rs` when given a network
@@ -121,9 +143,13 @@ pub enum MppError {
     /// whether the current timestamp has passed the challenge's `expires` field.
     /// No mismatch found.
     ChallengeExpired,
-    /// The simulated transaction fee (plus inclusion buffer) exceeds the
-    /// client's configured ceiling.  The payer should not sign this
-    /// credential; the resource server may be buggy or malicious.
+    /// The simulated transaction fee (plus inclusion buffer) exceeds a
+    /// configured ceiling.
+    ///
+    /// Returned by `MppClient` when the fee exceeds the payer's ceiling (the
+    /// payer should not sign; the resource server may be buggy or malicious),
+    /// and by `settle_pull_mode` in `server.rs` when a sponsored settlement's
+    /// fee exceeds `MppServerConfig::max_transaction_fee_stroops`.
     FeeExceedsCeiling {
         fee_stroops: i64,
         ceiling_stroops: i64,
@@ -297,13 +323,12 @@ pub enum MppError {
     ChallengeExpiresMismatch,
     /// A verification check failed: structural or signature validation of the
     /// credential, transfer parameters (recipient, amount, asset), time bounds,
-    /// simulation effects, or server fee ceiling constraints.
+    /// or simulation effects.
     ///
     /// Call sites span `client.rs` and `server.rs`. All sites check conformance
-    /// with the MPP specification or simulation outcomes, except for one
-    /// deliberate fold-in: in sponsored pull mode, `server.rs` returns this
-    /// variant if the simulated fee exceeds the server's configured
-    /// `max_transaction_fee_stroops` ceiling, as no separate error variant exists.
+    /// with the MPP specification or simulation outcomes. Fee ceiling exceeded
+    /// in sponsored pull mode is reported as
+    /// [`FeeExceedsCeiling`](Self::FeeExceedsCeiling), not this variant.
     /// Audited for issue #307.
     VerificationFailed { reason: String },
     /// Verification succeeded but the final on-chain transaction status
@@ -328,6 +353,9 @@ impl fmt::Display for MppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HttpRequestFailed { reason } => write!(f, "HTTP request failed: {reason}"),
+            Self::HttpClientBuildFailed { reason } => {
+                write!(f, "HTTP client build failed: {reason}")
+            }
             Self::UnexpectedStatus { status } => {
                 write!(f, "unexpected HTTP status {status} (expected 402 or 200)")
             }
@@ -357,6 +385,15 @@ impl fmt::Display for MppError {
             Self::InvalidChargeRequest { reason } => {
                 write!(f, "invalid charge request: {reason}")
             }
+            Self::EncodingFailed { reason } => write!(f, "encoding failed: {reason}"),
+            Self::TransactionNotLandedYet { transaction_hash } => write!(
+                f,
+                "transaction {transaction_hash} has not landed yet; retry shortly"
+            ),
+            Self::PayerSourceMismatch { source, payer } => write!(
+                f,
+                "credential source {source} does not match the payer {payer}"
+            ),
             Self::UnsupportedNetwork { network } => write!(f, "unsupported network: {network}"),
             Self::ChallengeExpired => write!(f, "challenge has expired"),
             Self::FeeExceedsCeiling {
@@ -504,6 +541,7 @@ impl MppError {
                 ("invalid-payload", "Invalid Payment Payload", 402, true)
             }
             Self::ForbiddenCredentialType
+            | Self::PayerSourceMismatch { .. }
             | Self::HashAlreadyConsumed
             | Self::PushModeForbidsFeePayer
             | Self::ServerAddressConflict
@@ -518,6 +556,8 @@ impl MppError {
                 ("settlement-failed", "Payment Settlement Failed", 402, true)
             }
             Self::HttpRequestFailed { .. }
+            | Self::HttpClientBuildFailed { .. }
+            | Self::EncodingFailed { .. }
             | Self::UnexpectedStatus { .. }
             | Self::UnexpectedStatusAfterPayment { .. }
             | Self::InvalidReceipt { .. }
@@ -534,7 +574,8 @@ impl MppError {
             | Self::RpcResponseDecodingFailed { .. }
             | Self::RpcFailed { .. }
             | Self::RpcTimeout { .. }
-            | Self::SettlementUnknown { .. } => (
+            | Self::SettlementUnknown { .. }
+            | Self::TransactionNotLandedYet { .. } => (
                 "internal-payment-error",
                 "Internal Payment Error",
                 500,
@@ -566,6 +607,24 @@ impl MppError {
 impl From<SorochargeError> for MppError {
     fn from(e: SorochargeError) -> Self {
         Self::Signing(e)
+    }
+}
+
+impl From<sorocharge_tx::Error> for MppError {
+    fn from(error: sorocharge_tx::Error) -> Self {
+        match error {
+            sorocharge_tx::Error::XdrEncodingFailed { reason } => {
+                Self::XdrEncodingFailed { reason }
+            }
+            sorocharge_tx::Error::UnexpectedTransactionShape { reason } => {
+                Self::UnexpectedTransactionShape { reason }
+            }
+            sorocharge_tx::Error::ForbiddenCredentialType => Self::ForbiddenCredentialType,
+            sorocharge_tx::Error::UnsupportedSignerAddress => Self::XdrEncodingFailed {
+                reason: "signer must be an Ed25519 account".to_string(),
+            },
+            sorocharge_tx::Error::Signing(error) => Self::from(error),
+        }
     }
 }
 
@@ -743,6 +802,14 @@ mod problem_details_tests {
                 402,
             ),
             (MppError::ServerAddressConflict, "verification-failed", 402),
+            (
+                MppError::PayerSourceMismatch {
+                    source: "did:pkh:stellar:testnet:A".into(),
+                    payer: "A".into(),
+                },
+                "verification-failed",
+                402,
+            ),
             (
                 MppError::RpcFailed {
                     reason: "test".into(),

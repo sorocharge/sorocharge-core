@@ -159,7 +159,9 @@ pub enum CredentialKind {
     /// `SOROBAN_CREDENTIALS_ADDRESS_WITH_DELEGATES` (CAP-71 delegated
     /// signers): the payer address's credential is satisfied by signatures
     /// from one or more delegate addresses instead of, or in addition to,
-    /// the payer's own key.
+    /// the payer's own key. This supports only flat delegate lists; nested
+    /// CAP-71 delegates are rejected with
+    /// [`SorochargeError::NestedDelegatesUnsupported`].
     Delegated { signers: Vec<Address> },
 }
 
@@ -195,6 +197,26 @@ pub enum CredentialKind {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedEntry(pub(crate) SorobanAuthorizationEntry);
+
+impl serde::Serialize for UnsignedEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let b64 = self
+            .0
+            .to_xdr_base64(Limits::none())
+            .map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&b64)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UnsignedEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use stellar_xdr::ReadXdr as _;
+        let b64 = String::deserialize(deserializer)?;
+        let entry = SorobanAuthorizationEntry::from_xdr_base64(&b64, Limits::none())
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self(entry))
+    }
+}
 
 impl UnsignedEntry {
     /// The wrapped `SorobanAuthorizationEntry`, for callers that need to
@@ -277,6 +299,17 @@ fn build_delegated_credentials(
         .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
     {
         return Err(SorochargeError::DuplicateDelegateSigner);
+    }
+
+    let payer_xdr =
+        params
+            .payer
+            .to_xdr(Limits::none())
+            .map_err(|e| SorochargeError::XdrEncodingFailed {
+                reason: format!("failed to encode payer address: {e}"),
+            })?;
+    if keyed.iter().any(|(bytes, _)| bytes == &payer_xdr) {
+        return Err(SorochargeError::PayerAsDelegate);
     }
 
     let delegate_nodes: Vec<SorobanDelegateSignature> = keyed
@@ -419,6 +452,9 @@ pub(crate) fn build_charge_entry_with_nonce(
     if params.amount <= 0 {
         return Err(SorochargeError::AmountNonPositive);
     }
+    if params.payer == params.recipient {
+        return Err(SorochargeError::PayerEqualsRecipient);
+    }
     let root_invocation = build_transfer_invocation(params)?;
     let credentials = match credential {
         CredentialKind::Legacy => {
@@ -441,9 +477,8 @@ pub(crate) fn build_charge_entry_with_nonce(
 #[cfg(test)]
 mod golden_vector_tests {
     use super::*;
-    use crate::sign::{sign_entry, Signer};
+    use crate::sign::{sign_entry, signing_payload, Ed25519Signer, SignedEntry};
     use crate::verify::verify_entry;
-    use ed25519_dalek::{Signer as DalekSigner, SigningKey};
     use serde::Deserialize;
     use stellar_xdr::{Limits, ReadXdr, WriteXdr};
 
@@ -463,6 +498,8 @@ mod golden_vector_tests {
         #[serde(default)]
         delegate_signers: Vec<String>,
         #[serde(default)]
+        signing_payload_hex: String,
+        #[serde(default)]
         signing_payload_sha256: String,
         #[serde(default)]
         network_passphrase: String,
@@ -478,6 +515,98 @@ mod golden_vector_tests {
             .unwrap_or_else(|e| panic!("failed to read fixture {path}: {e}"));
         serde_json::from_str(&contents)
             .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"))
+    }
+
+    /// Every fixture records the `sdk_version` it was generated from, and
+    /// `tests/golden_vectors/package.json` pins the `@stellar/stellar-sdk`
+    /// version the generator runs against. Nothing else checks they agree,
+    /// so a fixture could be left over from an older SDK after a dependency
+    /// bump — and then the golden vectors prove nothing about the pinned
+    /// SDK. This reads the pin and every fixture and asserts they match.
+    /// It lives in this module so it runs under the existing `golden_vector`
+    /// test filter.
+    #[test]
+    fn every_fixture_sdk_version_matches_the_pinned_package_json() {
+        let golden_dir = format!("{}/../../tests/golden_vectors", env!("CARGO_MANIFEST_DIR"));
+
+        let package_path = format!("{golden_dir}/package.json");
+        let package_contents = std::fs::read_to_string(&package_path)
+            .unwrap_or_else(|e| panic!("failed to read {package_path}: {e}"));
+        let package: serde_json::Value = serde_json::from_str(&package_contents)
+            .unwrap_or_else(|e| panic!("failed to parse {package_path}: {e}"));
+        let pinned = package["devDependencies"]["@stellar/stellar-sdk"]
+            .as_str()
+            .expect("package.json should pin @stellar/stellar-sdk to a string version");
+
+        let fixtures_dir = format!("{golden_dir}/fixtures");
+        let dir = std::fs::read_dir(&fixtures_dir)
+            .unwrap_or_else(|e| panic!("failed to read fixtures directory {fixtures_dir}: {e}"));
+
+        let mut checked = 0usize;
+        for entry in dir {
+            let path = entry
+                .unwrap_or_else(|e| panic!("failed to read an entry in {fixtures_dir}: {e}"))
+                .path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
+            let fixture: serde_json::Value = serde_json::from_str(&contents)
+                .unwrap_or_else(|e| panic!("failed to parse fixture {}: {e}", path.display()));
+            // Only SDK-generated fixtures carry sdk_version. The sac_*
+            // fixtures are captured verbatim from real testnet transactions
+            // (they have tx_hash/source instead) and are not produced by the
+            // pinned SDK, so the pin does not apply to them.
+            let Some(sdk_version) = fixture.get("sdk_version") else {
+                continue;
+            };
+            let sdk_version = sdk_version.as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture {} has a non-string sdk_version field",
+                    path.display()
+                )
+            });
+            assert_eq!(
+                sdk_version,
+                pinned,
+                "fixture {} records sdk_version {sdk_version}, but package.json pins {pinned}",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "no fixtures were checked — {fixtures_dir} looks empty, so the pin is not actually enforced"
+        );
+    }
+
+    fn assert_unsigned_fixture_matches(name: &str, credential: CredentialKind) -> Fixture {
+        let fixture = load_fixture(name);
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse().unwrap(),
+            recipient: fixture.recipient.parse().unwrap(),
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        let unsigned =
+            build_charge_entry_with_nonce(&params, credential, fixture.nonce.parse().unwrap())
+                .expect("build entry from reference fixture");
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode");
+        let actual_bytes = unsigned
+            .as_xdr()
+            .to_xdr(Limits::none())
+            .expect("constructed entry should encode");
+        let expected_bytes = expected
+            .to_xdr(Limits::none())
+            .expect("decoded fixture should re-encode");
+        assert_eq!(actual_bytes, expected_bytes, "{name} XDR differs from SDK");
+        fixture
     }
 
     /// Encodes each address to its XDR bytes — the exact sort key the
@@ -663,6 +792,144 @@ mod golden_vector_tests {
     }
 
     #[test]
+    fn contract_recipient_fixtures_match_reference_sdk_for_each_credential_kind() {
+        for (name, kind) in [
+            ("legacy_transfer_contract_recipient", CredentialKind::Legacy),
+            (
+                "address_v2_transfer_contract_recipient",
+                CredentialKind::AddressV2,
+            ),
+        ] {
+            let fixture = assert_unsigned_fixture_matches(name, kind);
+            assert!(
+                matches!(
+                    fixture.recipient.parse::<ScAddress>().unwrap(),
+                    ScAddress::Contract(_)
+                ),
+                "{name} must pay a contract address"
+            );
+        }
+
+        let fixture = load_fixture("delegated_transfer_contract_recipient");
+        let signers = fixture
+            .delegate_signers
+            .iter()
+            .map(|address| address.parse::<ScAddress>().unwrap())
+            .collect();
+        let fixture = assert_unsigned_fixture_matches(
+            "delegated_transfer_contract_recipient",
+            CredentialKind::Delegated { signers },
+        );
+        assert!(
+            matches!(
+                fixture.recipient.parse::<ScAddress>().unwrap(),
+                ScAddress::Contract(_)
+            ),
+            "delegated contract-recipient fixture must pay a contract address"
+        );
+    }
+
+    #[test]
+    fn verify_accepts_sdk_signed_contract_recipient_fixture() {
+        #[derive(Deserialize)]
+        struct SignedFixture {
+            asset_contract: String,
+            payer: String,
+            recipient: String,
+            amount: String,
+            valid_until_ledger: u32,
+            network_passphrase: String,
+            signed_entry_xdr_base64: String,
+        }
+
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/legacy_transfer_contract_recipient_signed.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read fixture {path}: {e}"));
+        let fixture: SignedFixture = serde_json::from_str(&contents)
+            .unwrap_or_else(|e| panic!("failed to parse fixture {path}: {e}"));
+        let recipient: ScAddress = fixture.recipient.parse().unwrap();
+        assert!(
+            matches!(recipient, ScAddress::Contract(_)),
+            "signed fixture must pay a contract address"
+        );
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse().unwrap(),
+            recipient,
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        let xdr = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.signed_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("signed fixture XDR should decode");
+        let signed = SignedEntry::try_from_xdr(xdr).expect("flat entry should be supported");
+
+        assert!(verify_entry(
+            &signed,
+            &params,
+            fixture.valid_until_ledger - 1,
+            &fixture.network_passphrase,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn nonce_and_ledger_boundaries_match_reference_entry_and_signing_payload() {
+        let cases = [
+            ("legacy_nonce_negative_one", -1_i64, 123_456),
+            ("legacy_nonce_i64_min", i64::MIN, 123_456),
+            ("legacy_nonce_i64_max", i64::MAX, 123_456),
+            ("legacy_ledger_zero", 42_i64, 0),
+            ("legacy_ledger_u32_max", 42_i64, u32::MAX),
+        ];
+
+        for (name, expected_nonce, expected_ledger) in cases {
+            let fixture = assert_unsigned_fixture_matches(name, CredentialKind::Legacy);
+            assert_eq!(fixture.nonce.parse::<i64>().unwrap(), expected_nonce);
+            assert_eq!(fixture.valid_until_ledger, expected_ledger);
+            assert_eq!(fixture.signing_payload_hex.len(), 64);
+
+            let params = ChargeParams {
+                asset_contract: fixture.asset_contract.parse().unwrap(),
+                amount: fixture.amount.parse().unwrap(),
+                payer: fixture.payer.parse().unwrap(),
+                recipient: fixture.recipient.parse().unwrap(),
+                valid_until_ledger: fixture.valid_until_ledger,
+            };
+            let unsigned =
+                build_charge_entry_with_nonce(&params, CredentialKind::Legacy, expected_nonce)
+                    .expect("boundary entry should build");
+            let actual_payload = signing_payload(
+                &unsigned.as_xdr().credentials,
+                &unsigned.as_xdr().root_invocation,
+                "Test SDF Network ; September 2015",
+            )
+            .expect("boundary signing payload should encode");
+            let expected_payload: Vec<u8> = fixture
+                .signing_payload_hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let byte = std::str::from_utf8(pair).expect("fixture hex should be ASCII");
+                    u8::from_str_radix(byte, 16).expect("fixture should contain valid hex")
+                })
+                .collect();
+            assert_eq!(
+                actual_payload.as_slice(),
+                expected_payload.as_slice(),
+                "{name} signing payload differs from SDK"
+            );
+        }
+    }
+
+    #[test]
     fn delegated_transfer_matches_reference_sdk_byte_for_byte() {
         let fixture = load_fixture("delegated_transfer");
 
@@ -793,6 +1060,202 @@ mod golden_vector_tests {
         );
     }
 
+    /// Builds the fixture's entry from its (unsorted) delegate list with the
+    /// fixture's fixed nonce, so only the delegate order can vary.
+    fn build_from_fixture(fixture: &Fixture, signers: Vec<ScAddress>) -> UnsignedEntry {
+        let params = ChargeParams {
+            asset_contract: fixture.asset_contract.parse::<ScAddress>().unwrap(),
+            amount: fixture.amount.parse().unwrap(),
+            payer: fixture.payer.parse::<ScAddress>().unwrap(),
+            recipient: fixture.recipient.parse::<ScAddress>().unwrap(),
+            valid_until_ledger: fixture.valid_until_ledger,
+        };
+        let nonce: i64 = fixture.nonce.parse().unwrap();
+        build_charge_entry_with_nonce(&params, CredentialKind::Delegated { signers }, nonce)
+            .expect("build_charge_entry_with_nonce should succeed for Delegated credentials")
+    }
+
+    fn fixture_signers(fixture: &Fixture) -> Vec<ScAddress> {
+        fixture
+            .delegate_signers
+            .iter()
+            .map(|s| s.parse::<ScAddress>().unwrap())
+            .collect()
+    }
+
+    /// Smart-wallet setups mix account (`G...`) and contract (`C...`)
+    /// delegate signers. Their XDR encodings start with different
+    /// `ScAddress` discriminants (account = 0, contract = 1), so CAP-71's
+    /// strictly ascending order puts every account before every contract —
+    /// the opposite of a strkey string sort, where `C` precedes `G`. The
+    /// fixture interleaves the two kinds and lists each kind out of order,
+    /// so matching the reference SDK's bytes proves the sort key holds
+    /// across address kinds, not just among accounts.
+    #[test]
+    fn delegated_transfer_with_mixed_account_and_contract_signers_matches_reference_sdk() {
+        let fixture = load_fixture("delegated_transfer_mixed_signers");
+        let signers = fixture_signers(&fixture);
+
+        let is_contract = |a: &ScAddress| matches!(a, ScAddress::Contract(_));
+        let contracts = signers.iter().filter(|a| is_contract(a)).count();
+        let accounts = signers
+            .iter()
+            .filter(|a| matches!(a, ScAddress::Account(_)))
+            .count();
+        assert!(
+            contracts >= 2 && accounts >= 2,
+            "fixture must mix at least two account and two contract delegates, got {accounts} accounts and {contracts} contracts"
+        );
+
+        // The input proves nothing about sorting unless it starts unsorted,
+        // and proves nothing about the sort *key* unless a strkey string
+        // sort would give a different order than the XDR-byte sort.
+        let input_bytes = xdr_encoded_addresses(&signers);
+        let mut ascending_bytes = input_bytes.clone();
+        ascending_bytes.sort();
+        assert_ne!(
+            input_bytes, ascending_bytes,
+            "fixture delegate_signers must be listed in deliberately unsorted order"
+        );
+        let mut by_string = fixture.delegate_signers.clone();
+        by_string.sort();
+        let by_string: Vec<ScAddress> = by_string.iter().map(|s| s.parse().unwrap()).collect();
+        assert_ne!(
+            xdr_encoded_addresses(&by_string),
+            ascending_bytes,
+            "a strkey string sort must disagree with the XDR-byte sort, or the fixture cannot tell them apart"
+        );
+
+        let unsigned = build_from_fixture(&fixture, signers);
+
+        let SorobanCredentials::AddressWithDelegates(built) = &unsigned.as_xdr().credentials else {
+            panic!("built entry should carry AddressWithDelegates credentials");
+        };
+        let kinds: Vec<bool> = built
+            .delegates
+            .iter()
+            .map(|d| is_contract(&d.address))
+            .collect();
+        assert!(
+            kinds.windows(2).all(|pair| !(pair[0] && !pair[1])),
+            "every account delegate must precede every contract delegate, got contract flags {kinds:?}"
+        );
+        let output_bytes: Vec<Vec<u8>> = built
+            .delegates
+            .iter()
+            .map(|d| {
+                d.address
+                    .to_xdr(Limits::none())
+                    .expect("an ScAddress always encodes to XDR")
+            })
+            .collect();
+        assert_eq!(
+            output_bytes, ascending_bytes,
+            "delegate nodes must be the input signers, strictly ascending by XDR-encoded address bytes"
+        );
+
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode");
+        assert_eq!(
+            unsigned
+                .as_xdr()
+                .to_xdr(Limits::none())
+                .expect("constructed entry should encode to XDR"),
+            expected
+                .to_xdr(Limits::none())
+                .expect("decoded fixture should re-encode to XDR"),
+            "sorocharge-signer's mixed account/contract Delegated entry must be byte-identical to @stellar/stellar-sdk 17.4.0's output"
+        );
+    }
+
+    /// The order a caller lists delegates in must not matter: every
+    /// permutation of the mixed fixture's four signers (all 24) has to build
+    /// the same bytes, which are the reference SDK's.
+    #[test]
+    fn delegated_entry_bytes_do_not_depend_on_signer_order() {
+        let fixture = load_fixture("delegated_transfer_mixed_signers");
+        let expected = SorobanAuthorizationEntry::from_xdr_base64(
+            &fixture.unsigned_entry_xdr_base64,
+            Limits::none(),
+        )
+        .expect("fixture XDR should decode")
+        .to_xdr(Limits::none())
+        .expect("decoded fixture should re-encode to XDR");
+
+        let mut signers = fixture_signers(&fixture);
+        let mut permutations = 0;
+        // Heap's algorithm: visits every ordering exactly once.
+        let n = signers.len();
+        let mut counters = vec![0usize; n];
+        let mut check = |order: &[ScAddress]| {
+            let built = build_from_fixture(&fixture, order.to_vec())
+                .as_xdr()
+                .to_xdr(Limits::none())
+                .expect("constructed entry should encode to XDR");
+            assert_eq!(
+                built, expected,
+                "signer order {order:?} built different bytes"
+            );
+            permutations += 1;
+        };
+        check(&signers);
+        let mut i = 0;
+        while i < n {
+            if counters[i] < i {
+                if i % 2 == 0 {
+                    signers.swap(0, i);
+                } else {
+                    signers.swap(counters[i], i);
+                }
+                check(&signers);
+                counters[i] += 1;
+                i = 0;
+            } else {
+                counters[i] = 0;
+                i += 1;
+            }
+        }
+        assert_eq!(permutations, 24, "four signers have 24 orderings");
+    }
+
+    #[test]
+    fn rejects_payer_equals_recipient_for_all_credential_kinds() {
+        let addr: ScAddress = "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
+            .parse()
+            .unwrap();
+        let params = ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1_000,
+            payer: addr.clone(),
+            recipient: addr.clone(),
+            valid_until_ledger: 100,
+        };
+
+        assert_eq!(
+            build_charge_entry_with_nonce(&params, CredentialKind::Legacy, 1),
+            Err(SorochargeError::PayerEqualsRecipient)
+        );
+        assert_eq!(
+            build_charge_entry_with_nonce(&params, CredentialKind::AddressV2, 1),
+            Err(SorochargeError::PayerEqualsRecipient)
+        );
+        assert_eq!(
+            build_charge_entry_with_nonce(
+                &params,
+                CredentialKind::Delegated {
+                    signers: vec![addr]
+                },
+                1
+            ),
+            Err(SorochargeError::PayerEqualsRecipient)
+        );
+    }
+
     #[test]
     fn delegated_credential_rejects_empty_signers() {
         let params = ChargeParams {
@@ -852,6 +1315,45 @@ mod golden_vector_tests {
     /// same order the reference SDK's `buildWithDelegatesEntry` dedups in.
     /// With only two signers a duplicate is trivially adjacent either way,
     /// which is why this case needs three.
+    #[test]
+    fn delegated_credential_rejects_payer_as_delegate() {
+        let payer: ScAddress = "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
+            .parse()
+            .unwrap();
+        let other: ScAddress = "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+            .parse()
+            .unwrap();
+        let params = ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1,
+            payer: payer.clone(),
+            recipient: other.clone(),
+            valid_until_ledger: 1,
+        };
+
+        // payer is the only signer
+        let result = build_charge_entry_with_nonce(
+            &params,
+            CredentialKind::Delegated {
+                signers: vec![payer.clone()],
+            },
+            1,
+        );
+        assert_eq!(result, Err(SorochargeError::PayerAsDelegate));
+
+        // payer is one of multiple signers
+        let result = build_charge_entry_with_nonce(
+            &params,
+            CredentialKind::Delegated {
+                signers: vec![other, payer],
+            },
+            1,
+        );
+        assert_eq!(result, Err(SorochargeError::PayerAsDelegate));
+    }
+
     #[test]
     fn delegated_credential_rejects_duplicate_signers_after_sorting() {
         let first: ScAddress = "GDDIEJRXY7JRB3CXMJ56AC5CLHJFG5E7JKXWIRDQZ756KORV64ZEEQ3N"
@@ -997,19 +1499,8 @@ mod golden_vector_tests {
     /// An ed25519 signer for the fixture payer, using the same 32-byte seed
     /// `generate.mjs` derives that payer from, so build→sign→verify runs
     /// end-to-end on one key.
-    struct FixedSeedPayerSigner {
-        signing_key: SigningKey,
-        address: Address,
-    }
-
-    impl Signer for FixedSeedPayerSigner {
-        fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-            Ok(self.signing_key.sign(preimage).to_bytes())
-        }
-
-        fn address(&self) -> Address {
-            self.address.clone()
-        }
+    fn fixed_seed_payer_signer() -> Ed25519Signer {
+        Ed25519Signer::from_seed([0x11u8; 32])
     }
 
     /// Round-trips a boundary amount through the exact public path a caller
@@ -1041,10 +1532,7 @@ mod golden_vector_tests {
             "the built entry's Int128Parts must reassemble to exactly the amount passed in"
         );
 
-        let signer = FixedSeedPayerSigner {
-            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
-            address: params.payer.clone(),
-        };
+        let signer = fixed_seed_payer_signer();
         let signed = sign_entry(unsigned, &signer, network_passphrase)
             .expect("sign_entry should succeed for the fixture payer's key");
 
@@ -1105,10 +1593,7 @@ mod golden_vector_tests {
             "an unsigned entry must report the valid_until_ledger it was built with"
         );
 
-        let signer = FixedSeedPayerSigner {
-            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
-            address: params.payer.clone(),
-        };
+        let signer = fixed_seed_payer_signer();
         let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015")
             .expect("sign_entry should succeed for a signer that matches the payer node");
         assert_eq!(
@@ -1131,9 +1616,11 @@ mod golden_vector_tests {
     #[test]
     fn expiration_ledger_is_reported_for_delegated_credentials() {
         let fixture = load_fixture("legacy_transfer");
-        let payer = fixture.payer.parse::<ScAddress>().unwrap();
+        // The delegate signer must be a different address from the payer;
+        // using the payer as its own delegate is rejected by #468.
+        let delegate: ScAddress = fixture.recipient.parse::<ScAddress>().unwrap();
         assert_expiration_ledger_is_reported(CredentialKind::Delegated {
-            signers: vec![payer],
+            signers: vec![delegate],
         });
     }
 }

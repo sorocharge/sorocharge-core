@@ -16,7 +16,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, CredentialKind,
-    SignedEntry, Signer,
+    LedgerCloseEstimator, SignedEntry, Signer,
 };
 use std::sync::atomic::{AtomicI64, Ordering};
 use stellar_xdr::{
@@ -26,7 +26,9 @@ use stellar_xdr::{
 use tokio::sync::Mutex;
 
 use crate::error::{MppError, MppErrorResponse};
-use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
+use crate::header::{
+    build_www_authenticate_header_with_options, encode_base64url_jcs, ChallengeOptions,
+};
 use crate::network::caip2_for_passphrase;
 use crate::rpc::call_with_timeout;
 use crate::time::{format_rfc3339, now_unix_seconds, parse_rfc3339};
@@ -39,7 +41,6 @@ use crate::types::{
     SettlementOutcome, SettlementStatus, MAX_TRANSACTION_LEN, MAX_TRANSACTION_XDR_BYTES,
 };
 
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Server configuration. The MPP spec (unlike x402's `exact` scheme on
@@ -259,6 +260,43 @@ mod issue_regression_tests {
     );
     }
 
+    /// Issue #462: push mode tells "not landed yet" (retryable) from
+    /// "failed on chain" (permanent).
+    #[tokio::test]
+    async fn push_mode_tells_not_landed_yet_from_failed() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let expected = charge_request(false);
+        let hash = "ab".repeat(32);
+        let mut credential = credential_for(&expected, Payload::Hash { hash: hash.clone() });
+        credential.challenge.expires = Some(format_rfc3339(now_unix_seconds().saturating_add(60)));
+
+        rpc.set_get_transaction(MockGetTransaction::NotFound);
+        let not_found = server
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
+            .await;
+        assert!(
+            matches!(&not_found, Err(MppError::TransactionNotLandedYet { transaction_hash }) if *transaction_hash == hash),
+            "NOT_FOUND must be TransactionNotLandedYet, got {not_found:?}"
+        );
+
+        rpc.set_get_transaction(MockGetTransaction::Failed);
+        let failed = server
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
+            .await;
+        assert!(
+            matches!(&failed, Err(MppError::VerificationFailed { reason }) if reason.contains("failed on-chain")),
+            "FAILED must be a permanent VerificationFailed, got {failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn pending_settlement_status_reports_confirmed_failed_and_pending() {
         let server_signer = TestSigner::from_seed([0x22; 32]);
@@ -388,6 +426,81 @@ mod issue_regression_tests {
             500
         );
     }
+
+    #[tokio::test]
+    async fn multi_network_server_routes_challenges_and_settlements() {
+        use crate::server::{MppMultiNetworkServer, MppServerNetwork};
+        let rpc_testnet = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_pubnet = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let client_testnet = stellar_rpc_client::Client::new(&rpc_testnet.url).expect("client");
+        let client_pubnet = stellar_rpc_client::Client::new(&rpc_pubnet.url).expect("client");
+
+        let signer_testnet = TestSigner::from_seed([0x22; 32]);
+        let signer_pubnet = TestSigner::from_seed([0x33; 32]);
+
+        let server = MppMultiNetworkServer::new(
+            vec![
+                MppServerNetwork::new(
+                    "stellar:testnet",
+                    &client_testnet,
+                    &signer_testnet,
+                    "Test SDF Network ; September 2015",
+                ),
+                MppServerNetwork::new(
+                    "stellar:pubnet",
+                    &client_pubnet,
+                    &signer_pubnet,
+                    "Public Global Stellar Network ; September 2015",
+                ),
+            ],
+            MppServerConfig::default(),
+        );
+
+        let mut testnet_req = charge_request(true);
+        testnet_req.method_details.network = "stellar:testnet".to_string();
+
+        let mut pubnet_req = charge_request(true);
+        pubnet_req.method_details.network = "stellar:pubnet".to_string();
+        pubnet_req.currency =
+            "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH".to_string();
+
+        let expires = now_unix_seconds().saturating_add(300);
+
+        // The challenge carries the charge request base64url-encoded, so the
+        // network is read back out of it rather than searched for as text.
+        let challenge_network = |header: &str| -> String {
+            let start = header.find("request=\"").expect("request param") + "request=\"".len();
+            let end = start + header[start..].find('"').expect("request end");
+            crate::header::decode_base64url_json::<ChargeRequest>(&header[start..end])
+                .expect("decode request")
+                .method_details
+                .network
+        };
+
+        let header_testnet = server
+            .build_challenge_header("ch-test", "api.example.com", &testnet_req, expires)
+            .expect("testnet challenge");
+        assert_eq!(challenge_network(&header_testnet), "stellar:testnet");
+
+        let header_pubnet = server
+            .build_challenge_header("ch-pub", "api.example.com", &pubnet_req, expires)
+            .expect("pubnet challenge");
+        assert_eq!(challenge_network(&header_pubnet), "stellar:pubnet");
+
+        let unknown_req = ChargeRequest {
+            method_details: MethodDetails {
+                network: "stellar:unknown".to_string(),
+                fee_payer: true,
+            },
+            ..charge_request(true)
+        };
+        let unknown_err =
+            server.build_challenge_header("ch-unkn", "api.example.com", &unknown_req, expires);
+        assert!(matches!(
+            unknown_err,
+            Err(MppError::UnsupportedNetwork { .. })
+        ));
+    }
 }
 
 impl Default for MppServerConfig {
@@ -420,20 +533,150 @@ fn is_bad_sequence_error(error: &stellar_rpc_client::Error) -> bool {
         || normalized.contains("bad sequence")
 }
 
-/// The MPP server: verifies and settles `"stellar"`/`"charge"` payments,
-/// optionally sponsoring transaction fees from its own account.
+/// A network-specific server entry for multi-network routing.
+#[derive(Clone)]
+pub struct MppServerNetwork<'a> {
+    pub network: String,
+    pub rpc: &'a stellar_rpc_client::Client,
+    pub signer: &'a dyn Signer,
+    pub network_passphrase: String,
+}
+
+impl<'a> MppServerNetwork<'a> {
+    pub fn new(
+        network: impl Into<String>,
+        rpc: &'a stellar_rpc_client::Client,
+        signer: &'a dyn Signer,
+        network_passphrase: impl Into<String>,
+    ) -> Self {
+        Self {
+            network: network.into(),
+            rpc,
+            signer,
+            network_passphrase: network_passphrase.into(),
+        }
+    }
+}
+
+/// A multi-network MPP server that routes challenges and settlements
+/// based on `method_details.network`.
+pub struct MppMultiNetworkServer<'a> {
+    servers: std::collections::HashMap<String, MppServer<'a>>,
+    network_passphrases: std::collections::HashMap<String, String>,
+}
+
+impl<'a> MppMultiNetworkServer<'a> {
+    pub fn new(networks: Vec<MppServerNetwork<'a>>, config: MppServerConfig) -> Self {
+        let mut servers = std::collections::HashMap::new();
+        // Every accepted spelling of a network (its configured name and its
+        // CAIP-2 id) maps to the one name its server is stored under, so a
+        // single `MppServer` serves both without needing to be cloned.
+        let mut aliases = std::collections::HashMap::new();
+        for net in networks {
+            aliases.insert(net.network.clone(), net.network.clone());
+            if let Ok(caip) = caip2_for_passphrase(&net.network_passphrase) {
+                aliases.insert(caip.to_string(), net.network.clone());
+            }
+            let server = MppServer::new(
+                net.rpc,
+                net.signer,
+                net.network_passphrase.clone(),
+                config.clone(),
+            );
+            servers.insert(net.network.clone(), server);
+        }
+        Self {
+            servers,
+            network_passphrases: aliases,
+        }
+    }
+    pub fn server_for_network(&self, network: &str) -> Result<&MppServer<'a>, MppError> {
+        if let Some(server) = self
+            .network_passphrases
+            .get(network)
+            .and_then(|name| self.servers.get(name))
+        {
+            return Ok(server);
+        }
+        Err(MppError::UnsupportedNetwork {
+            network: network.to_string(),
+        })
+    }
+
+    pub fn build_challenge_header(
+        &self,
+        id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: u64,
+    ) -> Result<String, MppError> {
+        let server = self.server_for_network(&request.method_details.network)?;
+        server.build_challenge_header(id, realm, request, expires)
+    }
+
+    /// [`MppMultiNetworkServer::build_challenge_header`] with the optional
+    /// `description`, `opaque` and `digest` parameters in `options`.
+    pub fn build_challenge_header_with_options(
+        &self,
+        id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: u64,
+        options: ChallengeOptions<'_>,
+    ) -> Result<String, MppError> {
+        let server = self.server_for_network(&request.method_details.network)?;
+        server.build_challenge_header_with_options(id, realm, request, expires, options)
+    }
+
+    pub async fn settle_credential(
+        &self,
+        credential: &Credential,
+        expected: &ChargeRequest,
+        current_time: u64,
+        already_consumed: bool,
+    ) -> Result<SettlementOutcome, MppError> {
+        let server = self.server_for_network(&expected.method_details.network)?;
+        server
+            .settle_credential(credential, expected, current_time, already_consumed)
+            .await
+    }
+
+    pub async fn verify_credential(
+        &self,
+        credential: &Credential,
+        expected: &ChargeRequest,
+        current_time: u64,
+        already_consumed: bool,
+    ) -> Result<(), MppError> {
+        let server = self.server_for_network(&expected.method_details.network)?;
+        server
+            .verify_credential(credential, expected, current_time, already_consumed)
+            .await
+    }
+
+    pub fn error_response(
+        &self,
+        error: &MppError,
+        new_challenge_id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: u64,
+    ) -> Result<MppErrorResponse, MppError> {
+        let server = self.server_for_network(&request.method_details.network)?;
+        server.error_response(error, new_challenge_id, realm, request, expires)
+    }
+}
 pub struct MppServer<'a> {
     rpc: &'a stellar_rpc_client::Client,
     signer: &'a dyn Signer,
     network_passphrase: String,
     config: MppServerConfig,
-    /// Next sequence number to reserve from the fee-paying server account.
     server_next_sequence: Mutex<Option<i64>>,
-    /// Time at which the current challenge was issued, set by
-    /// `build_challenge_header`. Used for replay protection in
-    /// `settle_push_mode` to verify the transaction's ledger close time
-    /// is after the challenge was issued.
     challenge_issued_at: AtomicI64,
+    /// Measures how long the network's ledgers actually take to close, so
+    /// the spec's `ceil((expires - now) / ledger close time)` bound uses the
+    /// live figure rather than a fixed 5 seconds.
+    ledger_close: LedgerCloseEstimator,
 }
 
 type VerifiedCommon = (u64, Address, i128, Address);
@@ -447,26 +690,10 @@ impl<'a> MppServer<'a> {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use sorocharge_mpp::{MppServer, MppServerConfig};
-    /// # use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// # use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// # use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    /// #
-    /// # struct KeypairSigner(SigningKey);
-    /// #
-    /// # impl Signer for KeypairSigner {
-    /// #     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    /// #         Ok(self.0.sign(preimage).to_bytes())
-    /// #     }
-    /// #
-    /// #     fn address(&self) -> Address {
-    /// #         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    /// #             self.0.verifying_key().to_bytes(),
-    /// #         ))))
-    /// #     }
-    /// # }
+    /// # use sorocharge_signer::Ed25519Signer;
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let fee_payer = KeypairSigner(SigningKey::from_bytes(&[0x22; 32]));
+    /// let fee_payer = Ed25519Signer::from_seed([0x22; 32]);
     ///
     /// let server = MppServer::new(
     ///     &rpc,
@@ -492,6 +719,7 @@ impl<'a> MppServer<'a> {
             config,
             server_next_sequence: Mutex::new(None),
             challenge_issued_at: AtomicI64::new(0),
+            ledger_close: LedgerCloseEstimator::new(),
         }
     }
 
@@ -641,6 +869,10 @@ impl<'a> MppServer<'a> {
     /// own — this crate has no opinion on how challenge ids are generated
     /// or how the caller's challenge store keys them.
     ///
+    /// The optional `description`, `opaque`, and `digest` parameters are
+    /// written verbatim when `Some`. `opaque` carries server state through
+    /// the round trip; `digest` binds the request body to the challenge.
+    ///
     /// # Examples
     ///
     /// ```
@@ -648,26 +880,10 @@ impl<'a> MppServer<'a> {
     /// use sorocharge_mpp::{
     ///     ChargeRequest, MethodDetails, MppServer, MppServerConfig,
     /// };
-    /// # use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// # use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// # use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    /// #
-    /// # struct KeypairSigner(SigningKey);
-    /// #
-    /// # impl Signer for KeypairSigner {
-    /// #     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    /// #         Ok(self.0.sign(preimage).to_bytes())
-    /// #     }
-    /// #
-    /// #     fn address(&self) -> Address {
-    /// #         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    /// #             self.0.verifying_key().to_bytes(),
-    /// #         ))))
-    /// #     }
-    /// # }
+    /// # use sorocharge_signer::Ed25519Signer;
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let server_signer = KeypairSigner(SigningKey::from_bytes(&[0x22; 32]));
+    /// let server_signer = Ed25519Signer::from_seed([0x22; 32]);
     /// let server = MppServer::new(
     ///     &rpc,
     ///     &server_signer,
@@ -718,6 +934,32 @@ impl<'a> MppServer<'a> {
         request: &ChargeRequest,
         expires: u64,
     ) -> Result<String, MppError> {
+        self.build_challenge_header_with_options(
+            id,
+            realm,
+            request,
+            expires,
+            ChallengeOptions::default(),
+        )
+    }
+
+    /// [`MppServer::build_challenge_header`], also writing the optional
+    /// `description`, `opaque` and `digest` challenge parameters that are
+    /// set in `options` (issue #478).
+    ///
+    /// # Errors
+    ///
+    /// As [`MppServer::build_challenge_header`], and
+    /// [`MppError::InvalidChallenge`] if an optional value holds a character
+    /// that an RFC 9110 quoted-string cannot carry.
+    pub fn build_challenge_header_with_options(
+        &self,
+        id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: u64,
+        options: ChallengeOptions<'_>,
+    ) -> Result<String, MppError> {
         self.validate_charge_request(request)?;
         let request_b64 = encode_base64url_jcs(request)?;
         let challenge_id = if let Some(hmac_key) = &self.config.hmac_key {
@@ -737,11 +979,12 @@ impl<'a> MppServer<'a> {
             i64::try_from(now_unix_seconds()).unwrap_or(i64::MAX),
             Ordering::Relaxed,
         );
-        build_www_authenticate_header(
+        build_www_authenticate_header_with_options(
             &challenge_id,
             realm,
             &request_b64,
             Some(&format_rfc3339(expires)),
+            options,
         )
     }
 
@@ -800,26 +1043,10 @@ impl<'a> MppServer<'a> {
     ///     Challenge, ChargeRequest, Credential, MethodDetails, MppError, MppServer,
     ///     MppServerConfig, Payload,
     /// };
-    /// # use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    /// # use sorocharge_signer::{Address, Signer, SorochargeError};
-    /// # use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
-    /// #
-    /// # struct KeypairSigner(SigningKey);
-    /// #
-    /// # impl Signer for KeypairSigner {
-    /// #     fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
-    /// #         Ok(self.0.sign(preimage).to_bytes())
-    /// #     }
-    /// #
-    /// #     fn address(&self) -> Address {
-    /// #         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
-    /// #             self.0.verifying_key().to_bytes(),
-    /// #         ))))
-    /// #     }
-    /// # }
+    /// # use sorocharge_signer::Ed25519Signer;
     ///
     /// let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")?;
-    /// let server_signer = KeypairSigner(SigningKey::from_bytes(&[0x22; 32]));
+    /// let server_signer = Ed25519Signer::from_seed([0x22; 32]);
     /// let server = MppServer::new(
     ///     &rpc,
     ///     &server_signer,
@@ -890,6 +1117,8 @@ impl<'a> MppServer<'a> {
     /// [`MppError::VerificationFailed`]. A submitted transaction that remains
     /// unconfirmed within `rpc_timeout` returns
     /// [`SettlementOutcome::Pending`] instead of being reported as failed.
+    /// A sponsored settlement whose simulation-derived fee exceeds the
+    /// configured ceiling is reported as [`MppError::FeeExceedsCeiling`].
     pub async fn settle_credential(
         &self,
         credential: &Credential,
@@ -916,6 +1145,7 @@ impl<'a> MppServer<'a> {
                     transaction,
                     expected,
                     expires_at,
+                    current_time,
                     asset_contract,
                     amount,
                     recipient,
@@ -1031,8 +1261,10 @@ impl<'a> MppServer<'a> {
             Payload::Transaction { transaction } => {
                 self.verify_pull_mode(
                     transaction,
+                    credential.source.as_deref(),
                     expected,
                     expires_at,
+                    current_time,
                     asset_contract,
                     amount,
                     recipient,
@@ -1042,11 +1274,14 @@ impl<'a> MppServer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_pull_mode(
         &self,
         transaction_b64: &str,
+        source: Option<&str>,
         expected: &ChargeRequest,
         expires_at: u64,
+        current_time: u64,
         asset_contract: Address,
         amount: i128,
         recipient: Address,
@@ -1086,6 +1321,22 @@ impl<'a> MppServer<'a> {
                 reason: "transaction's transfer does not match the charge request".to_string(),
             });
         }
+        // Issue #460: a stated source must name this network and the payer
+        // that signed the auth entry, or the receipt would vouch for an
+        // identity nobody proved. The spec makes `source` optional, so a
+        // credential without one is still accepted.
+        if let Some(source) = source {
+            let payer_did = format!(
+                "did:pkh:{}:{}",
+                expected.method_details.network, transfer.from
+            );
+            if source != payer_did {
+                return Err(MppError::PayerSourceMismatch {
+                    source: source.to_string(),
+                    payer: payer_did,
+                });
+            }
+        }
 
         let current_ledger = call_with_timeout(
             self.config.rpc_timeout,
@@ -1097,8 +1348,15 @@ impl<'a> MppServer<'a> {
         )
         .await?
         .sequence;
-        let seconds_until_expiry = expires_at.saturating_sub(now_unix_seconds()).max(1);
-        let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
+        // Measured from the caller's `current_time`, the same clock the
+        // expiry check used, not the wall clock (issue #479), and converted
+        // to ledgers at the network's measured close time (issue #395).
+        let seconds_until_expiry = expires_at.saturating_sub(current_time).max(1);
+        let ledger_timeout = self
+            .ledger_close
+            .estimate(self.rpc, current_ledger, self.config.rpc_timeout)
+            .await
+            .ledgers_within(seconds_until_expiry);
         let valid_until_ledger =
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
         let expected_charge = ChargeParams {
@@ -1108,8 +1366,13 @@ impl<'a> MppServer<'a> {
             recipient: recipient.clone(),
             valid_until_ledger,
         };
+        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
+            MppError::VerificationFailed {
+                reason: e.to_string(),
+            }
+        })?;
         let verified = verify_entry(
-            &SignedEntry::from_xdr(auth_entry.clone()),
+            &signed_entry,
             &expected_charge,
             current_ledger,
             &self.network_passphrase,
@@ -1220,10 +1483,23 @@ impl<'a> MppServer<'a> {
             },
         )
         .await?;
-        if response.status != "SUCCESS" {
-            return Err(MppError::VerificationFailed {
-                reason: format!("transaction status is {}", response.status),
-            });
+        match response.status.as_str() {
+            "SUCCESS" => {}
+            "NOT_FOUND" => {
+                return Err(MppError::TransactionNotLandedYet {
+                    transaction_hash: hash_hex.to_string(),
+                });
+            }
+            "FAILED" => {
+                return Err(MppError::VerificationFailed {
+                    reason: format!("transaction failed on-chain: {hash_hex}"),
+                });
+            }
+            _ => {
+                return Err(MppError::VerificationFailed {
+                    reason: format!("transaction status is {}", response.status),
+                });
+            }
         }
         let envelope = response
             .envelope
@@ -1297,11 +1573,13 @@ impl<'a> MppServer<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn settle_pull_mode(
         &self,
         transaction_b64: &str,
         expected: &ChargeRequest,
         expires_at: u64,
+        current_time: u64,
         asset_contract: Address,
         amount: i128,
         recipient: Address,
@@ -1355,18 +1633,26 @@ impl<'a> MppServer<'a> {
         .sequence;
 
         // The spec: the auth entry expiration MUST NOT exceed
-        // currentLedger + ceil((expires-now) / DEFAULT_LEDGER_CLOSE_TIME).
+        // currentLedger + ceil((expires-now) / ledger close time), with the
+        // close time measured live (5s only when it cannot be measured).
         // `challenge_expires` already rejected a credential without `expires`,
         // so there is always a real expiry to cap against. This cap is
         // what verify_entry's ExpirationExceedsAllowance check enforces
         // against expected.valid_until_ledger, so it has to be the real
         // value, not a placeholder.
-        let seconds_until_expiry = expires_at.saturating_sub(now_unix_seconds()).max(1);
-        let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
+        // Measured from the caller's `current_time`, the same clock the
+        // expiry check used, not the wall clock (issue #479), and converted
+        // to ledgers at the network's measured close time (issue #395).
+        let seconds_until_expiry = expires_at.saturating_sub(current_time).max(1);
+        let ledger_timeout = self
+            .ledger_close
+            .estimate(self.rpc, current_ledger, self.config.rpc_timeout)
+            .await
+            .ledgers_within(seconds_until_expiry);
         let valid_until_ledger =
-            // ledger_timeout is the result of dividing seconds_until_expiry by 5
-            // (estimated ledger seconds). The result should fit in u32 for
-            // any reasonable expiry (even 2^31 seconds / 5 ≈ 4e8), but we
+            // ledger_timeout is seconds_until_expiry in ledgers at the measured
+            // close time (at least 2s each). The result should fit in u32 for
+            // any reasonable expiry (even 2^31 seconds / 2 ≈ 1e9), but we
             // defensively cap at u32::MAX rather than error out, since the
             // downstream verify_entry check against valid_until_ledger will
             // catch any genuine overflow.
@@ -1379,8 +1665,13 @@ impl<'a> MppServer<'a> {
             recipient: recipient.clone(),
             valid_until_ledger,
         };
+        let signed_entry = SignedEntry::try_from_xdr(auth_entry.clone()).map_err(|e| {
+            MppError::VerificationFailed {
+                reason: e.to_string(),
+            }
+        })?;
         let verified = verify_entry(
-            &SignedEntry::from_xdr(auth_entry.clone()),
+            &signed_entry,
             &expected_charge,
             current_ledger,
             &self.network_passphrase,
@@ -1466,11 +1757,9 @@ impl<'a> MppServer<'a> {
                 // transaction with a spuriously high fee.
                 .saturating_add(self.config.inclusion_buffer_stroops);
             if fee > self.config.max_transaction_fee_stroops {
-                return Err(MppError::VerificationFailed {
-                    reason: format!(
-                        "settlement fee {fee} stroops exceeds ceiling {} stroops",
-                        self.config.max_transaction_fee_stroops
-                    ),
+                return Err(MppError::FeeExceedsCeiling {
+                    fee_stroops: fee,
+                    ceiling_stroops: self.config.max_transaction_fee_stroops,
                 });
             }
             let soroban_data = stellar_xdr::SorobanTransactionData::from_xdr_base64(
@@ -1955,6 +2244,61 @@ mod tests {
             .expect("encode transfer event")
     }
 
+    /// The server bounds the entry's expiry by `ceil(remaining seconds /
+    /// close time)` with the close time it measures. The credential has 300
+    /// seconds left: on 10 s ledgers that is 30 ledgers, so an entry sized
+    /// for the old fixed 5 s (60 ledgers) is refused there, while the 5 s
+    /// fallback still accepts it when `getLedgers` is unavailable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiry_allowance_follows_the_measured_ledger_close_time() {
+        let cases: [(&str, Option<u64>, u32, bool); 4] = [
+            ("slow network, entry sized for 10 s", Some(10_000), 30, true),
+            ("slow network, entry sized for 5 s", Some(10_000), 60, false),
+            ("fast network allows more ledgers", Some(2_500), 120, true),
+            ("getLedgers unavailable: 5 s fallback", None, 60, true),
+        ];
+        for (name, close_millis, offset, accepted) in cases {
+            let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+            if let Some(millis) = close_millis {
+                rpc.set_ledger_close_millis(millis);
+            }
+            let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+            let server_signer = TestSigner::from_seed([0x22; 32]);
+            let payer = TestSigner::from_seed([0x33; 32]);
+            let params = charge_params(&payer.address(), CURRENT_LEDGER + offset);
+            rpc.set_simulation_events(vec![transfer_event_for(&params)]);
+            let entry = signed_entry(&params, &payer);
+            let transaction = build_sponsored_envelope(&params, &entry)
+                .expect("sponsored envelope")
+                .to_xdr_base64(Limits::none())
+                .expect("encode envelope");
+            let expected = charge_request(true);
+            let credential = credential_for(&expected, Payload::Transaction { transaction });
+            let server = MppServer::new(
+                &rpc_client,
+                &server_signer,
+                NETWORK_PASSPHRASE.to_string(),
+                MppServerConfig::default(),
+            );
+
+            let result = server
+                .verify_credential(&credential, &expected, now_unix_seconds(), false)
+                .await;
+            let refused_for_expiry = matches!(
+                &result,
+                Err(MppError::VerificationFailed { reason }) if reason.contains("exceeds the allowed")
+            );
+            if accepted {
+                assert!(result.is_ok(), "{name}: {result:?}");
+            } else {
+                assert!(
+                    refused_for_expiry,
+                    "{name}: want an expiry refusal, got {result:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_sponsored_settles_reserve_distinct_sequences_and_submit_time_bounds() {
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
@@ -2099,7 +2443,9 @@ mod tests {
     async fn sponsored_pull_rejects_the_servers_own_address() {
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let server_signer = TestSigner::from_seed([0x22; 32]);
+        // Not the [0x22; 32] key: that one is RECIPIENT, and a charge whose
+        // payer is also its recipient is refused earlier (issue #466).
+        let server_signer = TestSigner::from_seed([0x77; 32]);
 
         // An otherwise-valid entry, signed by the server's own key and
         // naming the server's own address as the payer. `verify_entry`
@@ -2257,6 +2603,149 @@ mod tests {
             matches!(result, Err(MppError::UnsupportedIntent { ref intent }) if intent == "other"),
             "expected UnsupportedIntent with intent 'other', got {result:?}"
         );
+    }
+
+    /// Issue #479: `settle_pull_mode` must use the injected `current_time`
+    /// for `seconds_until_expiry`, not `Utc::now()`. With an injected time
+    /// far in the future (past the challenge expiry), the expiry check must
+    /// fire even though real wall-clock time hasn't advanced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_mode_expiry_check_uses_injected_current_time_not_utc_now() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x33; 32]);
+
+        let valid_until = CURRENT_LEDGER + 60;
+        let params = charge_params(&payer.address(), valid_until);
+        let entry = signed_entry(&params, &payer);
+
+        // Challenge expires 10 seconds from now (real time)
+        let expires = now_unix_seconds() + 10;
+        let max_time = expires;
+        let tx = build_unsponsored_transaction(
+            &params,
+            &entry,
+            account_id(&payer.address()),
+            SequenceNumber(ACCOUNT_SEQ_NUM),
+            200,
+            SorobanTransactionData::default(),
+            max_time,
+        )
+        .expect("unsponsored transaction");
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        });
+        let transaction = envelope
+            .to_xdr_base64(Limits::none())
+            .expect("encode envelope");
+
+        let expected = charge_request(false);
+        let mut credential = credential_for(&expected, Payload::Transaction { transaction });
+        credential.challenge.expires = Some(format_rfc3339(expires));
+
+        let server = MppServer::new(
+            &rpc_client,
+            &payer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        // Inject a current_time that is AFTER the challenge expiry. If settle_pull_mode
+        // used Utc::now() this test would be a race; with the injected clock it's
+        // deterministic: the challenge expiry check fires immediately.
+        let injected_time = expires + 60;
+        let result = server
+            .settle_credential(&credential, &expected, injected_time, false)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::ChallengeExpired)),
+            "expected ChallengeExpired with injected time past expiry, got {result:?}"
+        );
+    }
+
+    /// Issue #460: a pull-mode credential's `source` must name the network
+    /// and the payer that signed the auth entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pull_mode_checks_the_credential_source_against_the_payer() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address(), CURRENT_LEDGER + 60);
+        let entry = signed_entry(&params, &payer);
+        let expires = now_unix_seconds() + 300;
+        let tx = build_unsponsored_transaction(
+            &params,
+            &entry,
+            account_id(&payer.address()),
+            SequenceNumber(ACCOUNT_SEQ_NUM),
+            200,
+            SorobanTransactionData::default(),
+            expires,
+        )
+        .expect("unsponsored transaction");
+        let transaction = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        })
+        .to_xdr_base64(Limits::none())
+        .expect("encode envelope");
+        let expected = charge_request(false);
+        let server = MppServer::new(
+            &rpc_client,
+            &payer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let credential_with = |source: Option<String>| {
+            let mut credential = credential_for(
+                &expected,
+                Payload::Transaction {
+                    transaction: transaction.clone(),
+                },
+            );
+            credential.challenge.expires = Some(format_rfc3339(expires));
+            credential.source = source;
+            credential
+        };
+        let network = &expected.method_details.network;
+        let someone_else = TestSigner::from_seed([0x99; 32]).address();
+
+        for wrong in [
+            format!("did:pkh:{network}:{someone_else}"),
+            format!("did:pkh:stellar:pubnet:{}", payer.address()),
+            payer.address().to_string(),
+        ] {
+            let result = server
+                .verify_credential(
+                    &credential_with(Some(wrong.clone())),
+                    &expected,
+                    now_unix_seconds(),
+                    false,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(MppError::PayerSourceMismatch { ref source, .. }) if *source == wrong),
+                "source {wrong} must be refused, got {result:?}"
+            );
+        }
+
+        let right = format!("did:pkh:{network}:{}", payer.address());
+        for source in [Some(right), None] {
+            let result = server
+                .verify_credential(
+                    &credential_with(source.clone()),
+                    &expected,
+                    now_unix_seconds(),
+                    false,
+                )
+                .await;
+            assert!(
+                !matches!(result, Err(MppError::PayerSourceMismatch { .. })),
+                "source {source:?} must pass the source check, got {result:?}"
+            );
+        }
     }
 
     /// Regression test for the sibling fix: with no `expires` on the
@@ -2704,6 +3193,86 @@ mod tests {
         );
     }
 
+    /// Issue #478: `build_challenge_header_with_options` must emit `description`, `opaque`,
+    /// and `digest` when provided, and omit them when absent.
+    #[test]
+    fn build_challenge_header_emits_optional_params_when_provided() {
+        use crate::header::parse_payment_auth_params;
+
+        let rpc_client = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org:443")
+            .expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let charge = charge_request(false);
+        let expires = now_unix_seconds() + 300;
+
+        let header = server
+            .build_challenge_header_with_options(
+                "test-id",
+                "test.example",
+                &charge,
+                expires,
+                ChallengeOptions {
+                    description: Some("Pay for API access"),
+                    opaque: Some("opaque-server-token"),
+                    digest: Some("sha-256=deadbeef"),
+                },
+            )
+            .expect("build_challenge_header must succeed");
+
+        let params = parse_payment_auth_params(&header).expect("parse header");
+        assert_eq!(
+            params.get("description").map(String::as_str),
+            Some("Pay for API access")
+        );
+        assert_eq!(
+            params.get("opaque").map(String::as_str),
+            Some("opaque-server-token")
+        );
+        assert_eq!(
+            params.get("digest").map(String::as_str),
+            Some("sha-256=deadbeef")
+        );
+    }
+
+    #[test]
+    fn build_challenge_header_omits_optional_params_when_absent() {
+        use crate::header::parse_payment_auth_params;
+
+        let rpc_client = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org:443")
+            .expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let charge = charge_request(false);
+        let expires = now_unix_seconds() + 300;
+        let header = server
+            .build_challenge_header_with_options(
+                "test-id",
+                "test.example",
+                &charge,
+                expires,
+                ChallengeOptions::default(),
+            )
+            .expect("build_challenge_header must succeed");
+
+        let params = parse_payment_auth_params(&header).expect("parse header");
+        assert!(!params.contains_key("description"));
+        assert!(!params.contains_key("opaque"));
+        assert!(!params.contains_key("digest"));
+    }
+
     /// `SettlementFailed` and `VerificationFailed` remain distinct: the
     /// former denotes a rejected or definitively failed submission, while
     /// the latter denotes invalid payment proof.
@@ -2719,6 +3288,83 @@ mod tests {
             std::mem::discriminant(&sf),
             std::mem::discriminant(&vf),
             "SettlementFailed and VerificationFailed must be distinct MppError variants"
+        );
+    }
+
+    // ── Issue #501 — hex_decode_32 ────────────────────────────────────────
+
+    #[test]
+    fn hex_decode_32_accepts_valid_lowercase() {
+        let s = "a".repeat(64);
+        assert!(
+            hex_decode_32(&s).is_some(),
+            "a valid 64-char lowercase hex string must decode successfully"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_accepts_valid_uppercase() {
+        let s = "A".repeat(64);
+        assert!(
+            hex_decode_32(&s).is_some(),
+            "a valid 64-char uppercase hex string must decode successfully"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_produces_correct_bytes() {
+        let s = "00".repeat(32);
+        assert_eq!(hex_decode_32(&s), Some([0u8; 32]));
+
+        let s = "ff".repeat(32);
+        assert_eq!(hex_decode_32(&s), Some([0xffu8; 32]));
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_63_char_input() {
+        let s = "a".repeat(63);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "a 63-char string must be rejected (not a multiple of 2 bytes for 32 bytes)"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_65_char_input() {
+        let s = "a".repeat(65);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "a 65-char string must be rejected (too long for 32 bytes)"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_non_hex_chars() {
+        // 'g' is not a valid hex digit
+        let s = "g".repeat(64);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "non-hex characters in a 64-char string must cause rejection"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_multibyte_utf8_even_if_byte_length_is_64() {
+        // 'ÿ' is 2 bytes in UTF-8, so 32 repetitions → 64 bytes, but
+        // s.len() == 64 while the string is 32 unicode chars, all non-ASCII.
+        let s = "ÿ".repeat(32);
+        assert_eq!(
+            s.len(),
+            64,
+            "pre-condition: 32×'ÿ' must be 64 bytes in UTF-8"
+        );
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "multibyte UTF-8 chars that happen to yield 64 bytes must be rejected"
         );
     }
 }

@@ -329,7 +329,15 @@ pub enum X402Error {
     /// settlement failed: the transaction may already be in flight and can
     /// still settle on-chain. Callers must not blindly re-sign and resend;
     /// reconcile the transaction before retrying.
-    SettlementUnknown { reason: String },
+    ///
+    /// `transaction` is the hash of the transaction that may be in flight,
+    /// when one had been built; pass it to
+    /// [`Facilitator::settlement_status`](crate::Facilitator::settlement_status)
+    /// to find out how it ended.
+    SettlementUnknown {
+        reason: String,
+        transaction: Option<String>,
+    },
     /// `extra.areFeesSponsored` was `false`. The `exact` scheme on Stellar
     /// defines only the facilitator-sponsored flow, so there is no transaction
     /// shape either side could use without contradicting the flag.
@@ -501,9 +509,16 @@ impl fmt::Display for X402Error {
                 "landed transaction {transaction_hash} does not show the expected transfer: \
                  {reason}"
             ),
-            Self::SettlementUnknown { reason } => {
-                write!(f, "settlement outcome unknown: {reason}")
-            }
+            Self::SettlementUnknown {
+                reason,
+                transaction,
+            } => match transaction {
+                Some(hash) => write!(
+                    f,
+                    "settlement outcome unknown: {reason} (transaction {hash})"
+                ),
+                None => write!(f, "settlement outcome unknown: {reason}"),
+            },
             Self::UnsponsoredFeesUnsupported => write!(
                 f,
                 "extra.areFeesSponsored is false, but the exact scheme on Stellar only defines \
@@ -563,5 +578,23 @@ impl From<PolicyViolation> for X402Error {
 impl From<SorochargeError> for X402Error {
     fn from(e: SorochargeError) -> Self {
         Self::Signing(e)
+    }
+}
+
+impl From<sorocharge_tx::Error> for X402Error {
+    fn from(error: sorocharge_tx::Error) -> Self {
+        match error {
+            sorocharge_tx::Error::XdrEncodingFailed { reason } => {
+                Self::XdrEncodingFailed { reason }
+            }
+            sorocharge_tx::Error::UnexpectedTransactionShape { reason } => {
+                Self::UnexpectedTransactionShape { reason }
+            }
+            sorocharge_tx::Error::ForbiddenCredentialType => Self::ForbiddenCredentialType,
+            sorocharge_tx::Error::UnsupportedSignerAddress => Self::XdrEncodingFailed {
+                reason: "facilitator signer must be an Ed25519 account".to_string(),
+            },
+            sorocharge_tx::Error::Signing(error) => Self::from(error),
+        }
     }
 }

@@ -5,17 +5,17 @@
 //! outside `sorocharge-signer`'s scope of "build/sign/verify one auth
 //! entry."
 
-use sorocharge_signer::{Address, ChargeParams, SignedEntry, Signer};
+use sorocharge_signer::{ChargeParams, SignedEntry, Signer};
 use stellar_xdr::{
-    AccountId, DecoratedSignature, HostFunction, Int128Parts, InvokeContractArgs,
-    InvokeHostFunctionOp, Limits, Memo, MuxedAccount, Operation, OperationBody, Preconditions,
-    PublicKey, ScAddress, ScSymbol, ScVal, SequenceNumber, Signature, SignatureHint,
-    SorobanAuthorizationEntry, SorobanCredentials, TimeBounds, TimePoint, Transaction,
-    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM,
+    AccountId, Limits, Memo, MuxedAccount, Preconditions, SequenceNumber,
+    SorobanAuthorizationEntry, Transaction, TransactionEnvelope, TransactionExt,
+    TransactionV1Envelope, Uint256, VecM,
 };
 
 use crate::error::X402Error;
 use crate::types::MAX_TRANSACTION_LEN;
+
+pub use sorocharge_tx::TransferArgs;
 
 /// Maximum XDR nesting depth accepted while decoding a client-supplied payment
 /// transaction envelope. A single SEP-41 transfer with one authorization entry
@@ -27,6 +27,11 @@ pub const PAYMENT_TRANSACTION_XDR_MAX_DEPTH: u32 = 32;
 /// transaction envelope. It matches `MAX_TRANSACTION_LEN`, the base64 bound
 /// enforced at deserialization in `types.rs`.
 pub const PAYMENT_TRANSACTION_XDR_MAX_LEN: usize = MAX_TRANSACTION_LEN;
+
+#[cfg(test)]
+use sorocharge_signer::Address;
+#[cfg(test)]
+use stellar_xdr::{ScAddress, SorobanCredentials};
 
 /// Bounded `Limits` for decoding an untrusted base64 `TransactionEnvelope`.
 /// Shared by the facilitator and the fuzz target so the two cannot diverge.
@@ -52,32 +57,6 @@ fn xdr_err(reason: impl Into<String>) -> X402Error {
     }
 }
 
-fn transfer_symbol() -> Result<ScSymbol, X402Error> {
-    "transfer"
-        .try_into()
-        .map(ScSymbol)
-        .map_err(|_| xdr_err("\"transfer\" symbol"))
-}
-
-fn build_transfer_host_function(params: &ChargeParams) -> Result<HostFunction, X402Error> {
-    let amount_parts = Int128Parts {
-        hi: (params.amount >> 64) as i64,
-        lo: (params.amount & (u64::MAX as i128)) as u64,
-    };
-    let args: VecM<ScVal> = vec![
-        ScVal::Address(params.payer.clone()),
-        ScVal::Address(params.recipient.clone()),
-        ScVal::I128(amount_parts),
-    ]
-    .try_into()
-    .map_err(|_| xdr_err("transfer args"))?;
-    Ok(HostFunction::InvokeContract(InvokeContractArgs {
-        contract_address: params.asset_contract.clone(),
-        function_name: transfer_symbol()?,
-        args,
-    }))
-}
-
 /// Builds the `TransactionEnvelope` a client sends to the resource server:
 /// a single `invokeHostFunction` operation calling SEP-41 `transfer`,
 /// carrying `signed_entry` as its sole authorization entry, on the
@@ -88,17 +67,7 @@ pub(crate) fn build_payment_transaction_envelope(
     params: &ChargeParams,
     signed_entry: &SignedEntry,
 ) -> Result<TransactionEnvelope, X402Error> {
-    let host_function = build_transfer_host_function(params)?;
-    let auth: VecM<SorobanAuthorizationEntry> = vec![signed_entry.as_xdr().clone()]
-        .try_into()
-        .map_err(|_| xdr_err("auth entries"))?;
-    let operation = Operation {
-        source_account: None,
-        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
-            host_function,
-            auth,
-        }),
-    };
+    let operation = sorocharge_tx::build_invoke_operation(params, signed_entry)?;
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256(PLACEHOLDER_SOURCE_ACCOUNT)),
         fee: 0,
@@ -114,19 +83,6 @@ pub(crate) fn build_payment_transaction_envelope(
         tx,
         signatures: VecM::default(),
     }))
-}
-
-/// The `(contract, from, to, amount)` a SEP-41 `transfer` invocation
-/// authorizes.
-///
-/// `pub` only so the `fuzzing`-gated re-export in `lib.rs` can name it; the
-/// enclosing `tx` module is private, so this is not part of the crate's
-/// normal public surface.
-pub struct TransferArgs {
-    pub asset_contract: Address,
-    pub from: Address,
-    pub to: Address,
-    pub amount: i128,
 }
 
 /// Parses `envelope` as exactly one `invokeHostFunction` operation
@@ -146,79 +102,14 @@ pub struct TransferArgs {
 pub fn parse_payment_transaction(
     envelope: &TransactionEnvelope,
 ) -> Result<(TransferArgs, Transaction, SorobanAuthorizationEntry), X402Error> {
-    let TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) = envelope else {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected a v1 (ENVELOPE_TYPE_TX) transaction envelope".to_string(),
-        });
-    };
-    let [operation] = tx.operations.as_slice() else {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected exactly one operation".to_string(),
-        });
-    };
-    let OperationBody::InvokeHostFunction(invoke_op) = &operation.body else {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected an invokeHostFunction operation".to_string(),
-        });
-    };
-    let HostFunction::InvokeContract(invoke_args) = &invoke_op.host_function else {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected hostFunctionTypeInvokeContract".to_string(),
-        });
-    };
-    if invoke_args.function_name != transfer_symbol()? {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected function \"transfer\"".to_string(),
-        });
-    }
-    let [ScVal::Address(from), ScVal::Address(to), ScVal::I128(amount_parts)] =
-        invoke_args.args.as_slice()
-    else {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected exactly 3 args: address, address, i128".to_string(),
-        });
-    };
-    let amount = (i128::from(amount_parts.hi) << 64) | i128::from(amount_parts.lo);
-
-    let [auth_entry] = invoke_op.auth.as_slice() else {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "expected exactly one authorization entry".to_string(),
-        });
-    };
-    if !auth_entry.root_invocation.sub_invocations.is_empty() {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "authorization entry must not contain sub-invocations".to_string(),
-        });
-    }
-    // The operation's own invocation and the authorization entry's
-    // authorized invocation are independent fields in the XDR; nothing
-    // stops a client from making them differ. On real execution a mismatch
-    // here would just fail `require_auth` inside the token contract, but
-    // checking it explicitly fails fast instead of wasting a submission.
-    let expected_function = stellar_xdr::SorobanAuthorizedFunction::ContractFn(invoke_args.clone());
-    if auth_entry.root_invocation.function != expected_function {
-        return Err(X402Error::UnexpectedTransactionShape {
-            reason: "authorization entry's invocation does not match the operation's call"
-                .to_string(),
-        });
-    }
-    match &auth_entry.credentials {
-        SorobanCredentials::Address(_) | SorobanCredentials::AddressV2(_) => {}
-        SorobanCredentials::SourceAccount | SorobanCredentials::AddressWithDelegates(_) => {
-            return Err(X402Error::ForbiddenCredentialType);
-        }
-    }
-
-    Ok((
-        TransferArgs {
-            asset_contract: invoke_args.contract_address.clone(),
-            from: from.clone(),
-            to: to.clone(),
-            amount,
-        },
-        tx.clone(),
-        auth_entry.clone(),
-    ))
+    sorocharge_tx::parse_payment_transaction(
+        envelope,
+        &[
+            sorocharge_tx::AllowedCredentialKind::Legacy,
+            sorocharge_tx::AllowedCredentialKind::AddressV2,
+        ],
+    )
+    .map_err(Into::into)
 }
 
 /// Rebuilds a parsed payment transaction with `source` as the source
@@ -246,26 +137,12 @@ pub(crate) fn rebuild_for_settlement(
     ext: TransactionExt,
     max_time_unix: u64,
 ) -> Transaction {
-    let AccountId(public_key) = source;
-    Transaction {
-        source_account: MuxedAccount::Ed25519(match public_key {
-            PublicKey::PublicKeyTypeEd25519(key) => key,
-        }),
-        fee,
-        seq_num,
-        cond: Preconditions::Time(TimeBounds {
-            min_time: TimePoint(0),
-            max_time: TimePoint(max_time_unix),
-        }),
-        memo: Memo::None,
-        operations: tx.operations.clone(),
-        ext,
-    }
+    sorocharge_tx::rebuild_for_settlement(tx, source, fee, seq_num, ext, max_time_unix)
 }
 
 /// Signs `tx` for submission with `signer`'s key over its
-/// network-identified hash, producing a fully-signed V1
-/// `TransactionEnvelope`. Reuses `sorocharge_signer::Signer` (an interface
+/// network-identified hash, producing a fully-signed
+/// `TransactionV1Envelope`. Reuses `sorocharge_signer::Signer` (an interface
 /// generic over "sign this 32-byte digest") for a transaction-level
 /// signature rather than a Soroban authorization-entry signature — a
 /// different preimage, the same underlying ed25519 operation.
@@ -273,37 +150,8 @@ pub(crate) fn sign_transaction(
     tx: Transaction,
     signer: &dyn Signer,
     network_id: [u8; 32],
-) -> Result<TransactionEnvelope, X402Error> {
-    let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(public_key)))) =
-        signer.address()
-    else {
-        return Err(xdr_err("facilitator signer must be an Ed25519 account"));
-    };
-    let hash = tx
-        .hash(network_id)
-        .map_err(|e| xdr_err(format!("transaction hash: {e}")))?;
-    let raw_signature = signer.sign_preimage(&hash)?;
-    let hint = SignatureHint([
-        public_key[28],
-        public_key[29],
-        public_key[30],
-        public_key[31],
-    ]);
-    let decorated = DecoratedSignature {
-        hint,
-        signature: Signature(
-            raw_signature
-                .to_vec()
-                .try_into()
-                .map_err(|_| xdr_err("signature bytes"))?,
-        ),
-    };
-    Ok(TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx,
-        signatures: vec![decorated]
-            .try_into()
-            .map_err(|_| xdr_err("signatures"))?,
-    }))
+) -> Result<TransactionV1Envelope, X402Error> {
+    sorocharge_tx::sign_transaction(tx, signer, network_id).map_err(Into::into)
 }
 
 /// Golden-vector tests for issues #412 and #413, diffed against fixtures
@@ -317,7 +165,7 @@ mod golden_vector_tests {
     use ed25519_dalek::{Signer as DalekSigner, SigningKey};
     use serde::Deserialize;
     use sorocharge_signer::SignedEntry;
-    use stellar_xdr::{Limits, ReadXdr, WriteXdr};
+    use stellar_xdr::{Limits, PublicKey, ReadXdr, WriteXdr};
 
     struct TestSigner {
         signing_key: SigningKey,
@@ -376,10 +224,6 @@ mod golden_vector_tests {
     /// that fixture's bytes is equivalent to, and simpler than, duplicating
     /// `sorocharge-signer`'s nonce-pinning test machinery in this crate.
     #[test]
-    #[ignore = "requires the x402_payment_transaction_envelope fixture, which \
-                has not yet been generated by `npm run generate` (see \
-                tests/golden_vectors/generate.mjs) in this environment; \
-                remove this attribute once the fixture is committed"]
     fn payment_transaction_envelope_matches_reference_sdk_byte_for_byte() {
         let fixture: PaymentEnvelopeFixture =
             load_fixture_json("x402_payment_transaction_envelope");
@@ -438,10 +282,6 @@ mod golden_vector_tests {
     /// for byte against the same transaction signed by
     /// `@stellar/stellar-sdk`'s `Transaction.sign`.
     #[test]
-    #[ignore = "requires the x402_settlement_signature fixture, which has \
-                not yet been generated by `npm run generate` (see \
-                tests/golden_vectors/generate.mjs) in this environment; \
-                remove this attribute once the fixture is committed"]
     fn sign_transaction_matches_reference_sdk_signature_byte_for_byte() {
         #[derive(Deserialize)]
         struct SettlementFixture {
@@ -540,7 +380,7 @@ mod golden_vector_tests {
 
         let actual = sign_transaction(tx, &signer, network_id)
             .expect("sign_transaction should succeed for an Ed25519 signer");
-        let actual_bytes = actual
+        let actual_bytes = TransactionEnvelope::Tx(actual)
             .to_xdr(Limits::none())
             .expect("signed envelope should encode to XDR");
 
@@ -567,6 +407,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer as DalekSigner, SigningKey};
     use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
+    use stellar_xdr::OperationBody;
 
     struct TestSigner {
         signing_key: SigningKey,
@@ -620,6 +461,24 @@ mod tests {
         assert_eq!(transfer.to, params.recipient);
         assert_eq!(transfer.amount, params.amount);
         assert_eq!(auth_entry.credentials, signed.as_xdr().credentials);
+    }
+
+    #[test]
+    fn parse_accepts_address_v2_credentials() {
+        let params = test_params();
+        let signer = TestSigner {
+            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
+            address: params.payer.clone(),
+        };
+        let unsigned = build_charge_entry(&params, CredentialKind::AddressV2).unwrap();
+        let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015").unwrap();
+        let envelope = build_payment_transaction_envelope(&params, &signed).unwrap();
+
+        let (_, _, auth_entry) = parse_payment_transaction(&envelope).unwrap();
+        assert!(matches!(
+            auth_entry.credentials,
+            SorobanCredentials::AddressV2(_)
+        ));
     }
 
     #[test]
