@@ -6,7 +6,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
-    build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind, Signer,
+    build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind,
+    LedgerCloseEstimator, Signer,
 };
 use stellar_xdr::{
     AccountId, Limits, PublicKey, ReadXdr, ScAddress, SorobanTransactionData, WriteXdr,
@@ -20,7 +21,6 @@ use crate::time::{now_unix_seconds, parse_rfc3339};
 use crate::tx::{build_sponsored_envelope, build_unsponsored_transaction, sign_transaction};
 use crate::types::{Challenge, ChargeRequest, Credential, Payload, Receipt};
 
-const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_CHALLENGE_EXPIRY_SECONDS: i64 = 300;
 const SETTLEMENT_FEE_BUFFER_STROOPS: i64 = 100;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -182,6 +182,9 @@ pub struct MppClient<'a> {
     rpc: &'a stellar_rpc_client::Client,
     config: MppClientConfig,
     rpc_timeout: std::time::Duration,
+    /// Measures how long the network's ledgers actually take to close, so
+    /// an expiry in seconds becomes the right number of ledgers.
+    ledger_close: LedgerCloseEstimator,
 }
 
 impl<'a> MppClient<'a> {
@@ -236,6 +239,7 @@ impl<'a> MppClient<'a> {
             rpc,
             config,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            ledger_close: LedgerCloseEstimator::new(),
         })
     }
 
@@ -573,17 +577,21 @@ impl<'a> MppClient<'a> {
         .await?
         .sequence;
         let seconds_until_expiry = expires_at.saturating_sub(now);
-        // Half the spec's allowance. The server re-derives its bound from its own
-        // clock and the live ledger; if ledgers close slower than the 5s default,
-        // a full-allowance expiry fails that check. The margin keeps the
-        // expiry inside the bound (and shorter, so less exposed) at the cost of
-        // a shorter authorization window.
-        let ledger_timeout = seconds_until_expiry
-            .div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS)
+        // The server converts the same seconds into ledgers with the live
+        // close time it measures, so the client measures too (falling back
+        // to the spec's 5s if it cannot). Half the allowance is still kept
+        // as a margin: the two measurements are taken at different moments,
+        // and a shorter window is also less exposed.
+        let ledger_close = self
+            .ledger_close
+            .estimate(self.rpc, current_ledger, self.rpc_timeout)
+            .await;
+        let ledger_timeout = ledger_close
+            .ledgers_within(seconds_until_expiry)
             .div_ceil(2);
         let valid_until_ledger =
-            // ledger_timeout is the result of dividing seconds_until_expiry by 10
-            // (5 estimated ledger seconds * 2 margin). The result should fit in
+            // ledger_timeout is half of seconds_until_expiry in ledgers at the
+            // measured close time (at least 2s each). The result should fit in
             // u32 for any reasonable expiry, but we defensively cap at u32::MAX
             // rather than error out, since the downstream verify_entry check
             // against valid_until_ledger will catch any genuine overflow.
@@ -1174,6 +1182,52 @@ mod tests {
         }
     }
 
+    /// The signed entry's expiry ledger, read back from the credential.
+    fn signature_expiration_ledger(envelope: &TransactionEnvelope) -> u32 {
+        let TransactionEnvelope::Tx(v1) = envelope else {
+            panic!("expected a v1 envelope");
+        };
+        let stellar_xdr::OperationBody::InvokeHostFunction(op) = &v1.tx.operations[0].body else {
+            panic!("expected an invokeHostFunction operation");
+        };
+        match &op.auth[0].credentials {
+            stellar_xdr::SorobanCredentials::Address(credentials) => {
+                credentials.signature_expiration_ledger
+            }
+            other => panic!("expected legacy address credentials, got {other:?}"),
+        }
+    }
+
+    /// The challenge's remaining 300 seconds become ledgers at the close
+    /// time the client measures — half of `ceil(300 s / close time)`, the
+    /// client's margin — and at the spec's 5 s when `getLedgers` fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expiry_is_sized_from_the_measured_ledger_close_time() {
+        let cases: [(&str, Option<u64>, u32); 3] = [
+            ("slow network (10 s ledgers)", Some(10_000), 15),
+            ("fast network (2.5 s ledgers)", Some(2_500), 60),
+            ("getLedgers unavailable: 5 s fallback", None, 30),
+        ];
+        for (name, close_millis, want_offset) in cases {
+            let resource = MockResource::spawn(charge_request(true), Some(expires_in(300))).await;
+            let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+            if let Some(millis) = close_millis {
+                rpc.set_ledger_close_millis(millis);
+            }
+            let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+            let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+            let signer = TestSigner::from_seed([0x44; 32]);
+
+            client
+                .get_with_payment(&resource.url, &signer, NETWORK)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: payment flow: {e:?}"));
+            let expiration =
+                signature_expiration_ledger(&transaction_from(&resource.captured_credential()));
+            assert_eq!(expiration, CURRENT_LEDGER + want_offset, "{name}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sponsored_flow_builds_a_placeholder_source_transaction() {
         let resource = MockResource::spawn(charge_request(true), Some(expires_in(300))).await;
@@ -1200,8 +1254,9 @@ mod tests {
         );
         assert_eq!(v1.tx.seq_num.0, 1);
         assert_eq!(v1.tx.fee, 0);
-        // The sponsored path never needs the payer's account or a simulation.
-        assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
+        // The sponsored path never needs the payer's account or a simulation;
+        // it only measures the ledger close time to size the expiry.
+        assert_eq!(rpc.methods(), vec!["getLatestLedger", "getLedgers"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1424,7 +1479,12 @@ mod tests {
 
         assert_eq!(
             rpc.methods(),
-            vec!["getLatestLedger", "getLedgerEntries", "simulateTransaction"]
+            vec![
+                "getLatestLedger",
+                "getLedgers",
+                "getLedgerEntries",
+                "simulateTransaction"
+            ]
         );
     }
 
@@ -1458,6 +1518,7 @@ mod tests {
             rpc.methods(),
             vec![
                 "getLatestLedger",
+                "getLedgers",
                 "getLedgerEntries",
                 "simulateTransaction",
                 "sendTransaction",
