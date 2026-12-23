@@ -1172,7 +1172,8 @@ impl<'a> Facilitator<'a> {
                             reason: format!("transaction hash: {e}"),
                         })?,
                 );
-            let envelope = sign_transaction(final_tx, lane.signer, network_id)?;
+            let envelope =
+                TransactionEnvelope::Tx(sign_transaction(final_tx, lane.signer, network_id)?);
 
             // Recorded before sending: if this call dies after the network
             // accepts the transaction, a repeat finds the hash and does not
