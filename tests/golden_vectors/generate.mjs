@@ -185,6 +185,52 @@ function buildManyDelegatesEntry() {
   };
 }
 
+// Smart-wallet setups commonly mix account (G...) and contract (C...)
+// delegate signers. Their ScAddress XDR encodings differ in the leading
+// discriminant (SC_ADDRESS_TYPE_ACCOUNT = 0, SC_ADDRESS_TYPE_CONTRACT = 1),
+// so every account sorts before every contract, while a sort on the strkey
+// strings would put the contracts ("C...") first. The input interleaves the
+// two kinds and lists each kind out of order, so reproducing the reference
+// SDK's bytes proves the builder sorts on the XDR encoding across address
+// kinds, not just within one.
+function buildMixedDelegatesEntry() {
+  const accountA = Keypair.fromRawEd25519Seed(fixedSeed(0x44)).publicKey();
+  const accountD = Keypair.fromRawEd25519Seed(fixedSeed(0x99)).publicKey();
+  const contractLow = StrKey.encodeContract(fixedSeed(0x07));
+  const contractHigh = StrKey.encodeContract(fixedSeed(0xee));
+
+  const addressCredentials = new xdr.SorobanAddressCredentials({
+    address: new Address(payer).toScAddress(),
+    nonce,
+    signatureExpirationLedger: validUntilLedger,
+    signature: xdr.ScVal.scvVoid(),
+  });
+
+  const delegates = [
+    { address: contractHigh },
+    { address: accountD },
+    { address: contractLow },
+    { address: accountA },
+  ];
+
+  const entryWithoutDelegates = new xdr.SorobanAuthorizationEntry({
+    credentials:
+      xdr.SorobanCredentials.sorobanCredentialsAddress(addressCredentials),
+    rootInvocation: buildTransferInvocation(amount),
+  });
+
+  const entry = buildWithDelegatesEntry({
+    entry: entryWithoutDelegates,
+    validUntilLedgerSeq: validUntilLedger,
+    delegates,
+  });
+
+  return {
+    entry,
+    delegateSigners: delegates.map((delegate) => delegate.address),
+  };
+}
+
 function writeFixture(
   name,
   entry,
@@ -266,6 +312,15 @@ writeFixture("delegated_transfer_many_signers", manyDelegates.entry, {
   // purpose; the fixture's XDR reflects the sorted order
   // buildWithDelegatesEntry actually produced.
   delegate_signers: manyDelegates.delegateSigners,
+});
+
+const mixedDelegates = buildMixedDelegatesEntry();
+writeFixture("delegated_transfer_mixed_signers", mixedDelegates.entry, {
+  description:
+    "delegated_transfer_mixed_signers: two account and two contract delegate signers, interleaved and listed out of order, exercising the XDR-address-byte sort across ScAddress kinds (every account sorts before every contract, the opposite of a strkey string sort)",
+  // Listed in the deliberately unsorted input order; the fixture's XDR
+  // reflects the sorted order buildWithDelegatesEntry actually produced.
+  delegate_signers: mixedDelegates.delegateSigners,
 });
 
 const networkPassphrase = Networks.TESTNET;
