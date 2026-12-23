@@ -189,6 +189,20 @@ def evaluate(pr: dict, config: dict, cache: dict) -> None:
         print("  waiting for: " + ", ".join(waiting))
         return
 
+    # A branch protection rule that requires branches to be up to date
+    # refuses the merge of a branch that is behind its base. Say so, instead
+    # of letting GitHub's refusal turn the check red. Updating the branch
+    # makes a new commit, which needs its own approval.
+    status, compare = api("GET", f"/compare/{pr['base']['ref']}...{head}")
+    if status == 200 and (compare or {}).get("behind_by", 0) > 0:
+        set_status(
+            head, context, "pending",
+            f"Approved and green, but behind {pr['base']['ref']}: press Update branch, "
+            "then approve the new commit.",
+        )
+        print(f"  behind {pr['base']['ref']} by {compare['behind_by']} commits")
+        return
+
     if touches_workflows:
         set_status(
             head, context, "success",
