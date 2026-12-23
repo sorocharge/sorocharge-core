@@ -641,13 +641,12 @@ impl<'a> Facilitator<'a> {
                 accepted.pay_to == required.pay_to,
                 ReasonCode::WrongRecipient,
             ),
-            // The reference implementation has no code for this; the client
-            // signed for a different validity window, so its payload does
-            // not describe this deal.
+            // The client signed for a different validity window, so its
+            // payload does not describe this deal.
             (
                 "maxTimeoutSeconds",
                 accepted.max_timeout_seconds == required.max_timeout_seconds,
-                ReasonCode::PayloadMalformed,
+                ReasonCode::InvalidPayload,
             ),
         ] {
             if !matches {

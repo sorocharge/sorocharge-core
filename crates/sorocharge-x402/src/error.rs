@@ -593,7 +593,9 @@ impl X402Error {
             Self::FacilitatorAddressConflict => ReasonCode::UnsafeTxOrOpSource,
             Self::UnsponsoredFeesUnsupported => ReasonCode::UnsupportedPaymentFlow,
             Self::FeeExceedsCeiling { .. } => ReasonCode::FeeExceedsMaximum,
-            Self::RequestedTimeoutExceedsCeiling { .. } => ReasonCode::SignatureExpirationTooFar,
+            Self::RequestedTimeoutIsZero
+            | Self::RequestedTimeoutExceedsCeiling { .. }
+            | Self::InvalidMaxTimeoutSeconds { .. } => ReasonCode::InvalidPaymentRequirements,
             Self::Signing(error) => signer_code(error),
             Self::SettlementFailed { .. } | Self::SettledTransferMismatch { .. } => {
                 ReasonCode::TransactionFailed
@@ -756,15 +758,15 @@ mod reason_code_tests {
                 E::InvalidMaxTimeoutSeconds {
                     max_timeout_seconds: 0,
                 },
-                C::UnexpectedVerifyError,
+                C::InvalidPaymentRequirements,
             ),
-            (E::RequestedTimeoutIsZero, C::UnexpectedVerifyError),
+            (E::RequestedTimeoutIsZero, C::InvalidPaymentRequirements),
             (
                 E::RequestedTimeoutExceedsCeiling {
                     requested_seconds: 2,
                     ceiling_seconds: 1,
                 },
-                C::SignatureExpirationTooFar,
+                C::InvalidPaymentRequirements,
             ),
             (E::Signing(SorochargeError::AmountMismatch), C::WrongAmount),
             (

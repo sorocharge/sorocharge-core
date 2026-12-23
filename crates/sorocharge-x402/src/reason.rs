@@ -1,13 +1,22 @@
 //! The machine-readable reason codes a facilitator returns from `/verify`
 //! (`invalidReason`) and `/settle` (`errorReason`) (issue #421).
 //!
-//! The strings are the ones the x402 Stellar `exact` scheme uses, taken from
-//! the reference implementation `@x402/stellar` 2.35.0 (its
-//! `exact/facilitator` scheme), which is also the reference the golden
-//! vectors in `tests/golden_vectors` are checked against, and from
-//! `@x402/core` 2.35.0 for the codes that are not Stellar-specific. Clients
-//! and resource servers branch on these codes, so they are part of the wire
-//! format: never change one, only add.
+//! The strings come from three places, checked by
+//! `tests/golden_vectors/check_reason_codes.mjs` in CI:
+//!
+//! - the x402 v2 specification's error codes (`specs/x402-specification-v2.md`
+//!   §9 in the x402-foundation/x402 repository) for the codes every scheme
+//!   shares, such as `invalid_payload` and `invalid_payment_requirements`;
+//! - the Stellar `exact` scheme specification
+//!   (`specs/schemes/exact/scheme_exact_stellar.md`), which names
+//!   `invalid_exact_stellar_payload_fee_exceeds_maximum`;
+//! - the reference implementation `@x402/stellar` 2.35.0 (its
+//!   `exact/facilitator` scheme) and `@x402/core` 2.35.0 for the other
+//!   Stellar codes. These are also the packages the golden vectors in
+//!   `tests/golden_vectors` are checked against.
+//!
+//! Clients and resource servers branch on these codes, so they are part of
+//! the wire format: never change one, only add.
 //!
 //! A failure with no closer code reports [`ReasonCode::UnexpectedVerifyError`]
 //! from `/verify` or [`ReasonCode::UnexpectedSettleError`] from `/settle`,
@@ -38,6 +47,12 @@ pub enum ReasonCode {
     UnsupportedPaymentFlow,
     /// The payload could not be decoded, or is not a v1 transaction envelope.
     PayloadMalformed,
+    /// The payload is well formed but does not describe these requirements
+    /// (spec §9 `invalid_payload`).
+    InvalidPayload,
+    /// The payment requirements are invalid, or ask for something this
+    /// facilitator does not allow (spec §9 `invalid_payment_requirements`).
+    InvalidPaymentRequirements,
     /// Not exactly one `invokeHostFunction` contract-invocation operation.
     WrongOperation,
     /// The call goes to a different asset contract than required.
@@ -114,6 +129,8 @@ impl ReasonCode {
         Self::InvalidNetwork,
         Self::UnsupportedPaymentFlow,
         Self::PayloadMalformed,
+        Self::InvalidPayload,
+        Self::InvalidPaymentRequirements,
         Self::WrongOperation,
         Self::WrongAsset,
         Self::WrongFunctionName,
@@ -156,6 +173,8 @@ impl ReasonCode {
             Self::InvalidNetwork => "invalid_network",
             Self::UnsupportedPaymentFlow => "unsupported_payment_flow",
             Self::PayloadMalformed => "invalid_exact_stellar_payload_malformed",
+            Self::InvalidPayload => "invalid_payload",
+            Self::InvalidPaymentRequirements => "invalid_payment_requirements",
             Self::WrongOperation => "invalid_exact_stellar_payload_wrong_operation",
             Self::WrongAsset => "invalid_exact_stellar_payload_wrong_asset",
             Self::WrongFunctionName => "invalid_exact_stellar_payload_wrong_function_name",
