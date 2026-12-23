@@ -24,7 +24,7 @@ mod test_util;
 
 pub use client::{MppClient, MppPaymentMode, MppResponse};
 pub use error::{MppError, MppErrorResponse, MppResponseSnapshot, ProblemDetails};
-pub use header::encode_receipt_header;
+pub use header::{encode_receipt_header, ChallengeOptions};
 pub use server::{
     ConsumedHashStore, InMemoryConsumedHashStore, MppMultiNetworkServer, MppServer,
     MppServerConfig, MppServerNetwork,

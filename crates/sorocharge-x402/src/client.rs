@@ -530,8 +530,13 @@ impl X402Client {
         }
         // The envelope this client builds has no usable source, sequence or
         // fee, so it is only valid when the facilitator sponsors them.
+        // Of the sponsored entries, pick the one with the lowest amount
+        // (cheapest for the payer). `min_by_key` keeps the first of equal
+        // amounts, so ties follow the server's order. An amount that does not
+        // parse sorts last, and params_from_requirements reports it if chosen.
         let requirements = payable
-            .find(|r| r.extra.are_fees_sponsored)
+            .filter(|r| r.extra.are_fees_sponsored)
+            .min_by_key(|r| r.amount.parse::<i128>().unwrap_or(i128::MAX))
             .cloned()
             .ok_or(X402Error::UnsponsoredFeesUnsupported)?;
         let params = self.params_from_requirements(&requirements, network_passphrase, payer)?;
@@ -2304,6 +2309,119 @@ mod tests {
             resource.request_count(),
             0,
             "nothing may be requested without a ledger"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selects_cheapest_accepts_entry_among_matching_ones() {
+        // Build a PaymentRequired with two matching entries at different prices.
+        // The client must pick the cheaper one (amount=1000000), not the first (amount=42000000).
+        let expensive = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "42000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let cheap = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "1000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let required = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: crate::types::ResourceInfo {
+                url: "http://127.0.0.1/resource".to_string(),
+                description: None,
+                mime_type: None,
+            },
+            accepts: vec![expensive, cheap],
+            extensions: serde_json::Map::new(),
+        };
+
+        let resource = MockResource::spawn(required).await;
+        let client = permissive_client();
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await
+            .expect("payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let signature = resource.captured_signature();
+        let bytes = BASE64.decode(signature.trim()).expect("base64-decode");
+        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
+        assert_eq!(
+            payload.accepted.amount, "1000000",
+            "client must pick the cheapest matching entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selects_first_when_multiple_entries_have_equal_amounts() {
+        // Two entries with the same price; the first should be chosen (stable tie-break).
+        let first = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "5000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: PAY_TO.to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let second = PaymentRequirements {
+            scheme: "exact".to_string(),
+            network: "stellar:testnet".to_string(),
+            amount: "5000000".to_string(),
+            asset: ASSET.to_string(),
+            pay_to: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N".to_string(),
+            max_timeout_seconds: 60,
+            extra: StellarExtra {
+                are_fees_sponsored: true,
+            },
+        };
+        let required = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: crate::types::ResourceInfo {
+                url: "http://127.0.0.1/resource".to_string(),
+                description: None,
+                mime_type: None,
+            },
+            accepts: vec![first, second],
+            extensions: serde_json::Map::new(),
+        };
+
+        let resource = MockResource::spawn(required).await;
+        let client = permissive_client();
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await
+            .expect("payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let signature = resource.captured_signature();
+        let bytes = BASE64.decode(signature.trim()).expect("base64-decode");
+        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
+        assert_eq!(
+            payload.accepted.pay_to, PAY_TO,
+            "when amounts are equal, the first matching entry must be chosen"
         );
     }
 }

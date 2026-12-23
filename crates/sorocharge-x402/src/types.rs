@@ -93,6 +93,15 @@ pub const MAX_STRKEY_LEN: usize = 128;
 /// The decoded XDR is separately checked against the same bound and a depth
 /// limit in `facilitator::validate`.
 pub const MAX_TRANSACTION_LEN: usize = 64 * 1024;
+/// Maximum number of entries in `PaymentRequired::accepts`.
+///
+/// Per-field length bounds cap each `PaymentRequirements` string, but the
+/// collection itself was unbounded, so a malicious or compromised resource
+/// server could send a very large number of them and cause the client to
+/// spend unbounded time scanning. 32 entries is generous for any realistic
+/// server (which will typically offer one to a few options) while bounding
+/// the scan cost on the client and facilitator sides.
+pub const MAX_ACCEPTS: usize = 32;
 
 /// Rejects `value` if it exceeds `max` bytes, naming the field and both
 /// lengths in the error so the receiver can tell which field broke the
@@ -204,6 +213,21 @@ where
     D: serde::Deserializer<'de>,
 {
     bounded_string(deserializer, "transaction", MAX_TRANSACTION_LEN)
+}
+
+fn deserialize_accepts<'de, D>(deserializer: D) -> Result<Vec<PaymentRequirements>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let vec = Vec::<PaymentRequirements>::deserialize(deserializer)?;
+    if vec.len() > MAX_ACCEPTS {
+        return Err(serde::de::Error::custom(format!(
+            "field `accepts` has {} entries, exceeding the maximum of {}",
+            vec.len(),
+            MAX_ACCEPTS
+        )));
+    }
+    Ok(vec)
 }
 
 /// The protected resource a `PaymentRequired`/`PaymentPayload` concerns.
@@ -362,6 +386,7 @@ pub struct PaymentRequired {
     )]
     pub error: Option<String>,
     pub resource: ResourceInfo,
+    #[serde(deserialize_with = "deserialize_accepts")]
     pub accepts: Vec<PaymentRequirements>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extensions: serde_json::Map<String, serde_json::Value>,
@@ -1191,6 +1216,44 @@ mod tests {
         assert_eq!(parsed.accepts[0].amount, "1".repeat(MAX_AMOUNT_LEN));
         assert_eq!(parsed.accepts[0].asset, "a".repeat(MAX_STRKEY_LEN));
         assert_eq!(parsed.accepts[0].pay_to, "p".repeat(MAX_STRKEY_LEN));
+    }
+
+    #[test]
+    fn accepts_at_the_limit_is_accepted() {
+        let entry: serde_json::Value = serde_json::from_str(PAYMENT_REQUIREMENTS_JSON)
+            .expect("the spec's own example must parse");
+        let accepts: Vec<serde_json::Value> = (0..MAX_ACCEPTS).map(|_| entry.clone()).collect();
+        let json = serde_json::json!({
+            "x402Version": 2,
+            "resource": { "url": "https://example.com/weather" },
+            "accepts": accepts,
+            "extensions": {},
+        })
+        .to_string();
+        let parsed: PaymentRequired =
+            serde_json::from_str(&json).expect("accepts at MAX_ACCEPTS must be accepted");
+        assert_eq!(parsed.accepts.len(), MAX_ACCEPTS);
+    }
+
+    #[test]
+    fn accepts_over_the_limit_is_rejected() {
+        let entry: serde_json::Value = serde_json::from_str(PAYMENT_REQUIREMENTS_JSON)
+            .expect("the spec's own example must parse");
+        let accepts: Vec<serde_json::Value> = (0..MAX_ACCEPTS + 1).map(|_| entry.clone()).collect();
+        let json = serde_json::json!({
+            "x402Version": 2,
+            "resource": { "url": "https://example.com/weather" },
+            "accepts": accepts,
+            "extensions": {},
+        })
+        .to_string();
+        let err = serde_json::from_str::<PaymentRequired>(&json)
+            .expect_err("accepts with MAX_ACCEPTS+1 entries must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("accepts") && msg.contains(&MAX_ACCEPTS.to_string()),
+            "expected an error mentioning 'accepts' and the limit {MAX_ACCEPTS}, got: {msg}"
+        );
     }
 
     #[test]

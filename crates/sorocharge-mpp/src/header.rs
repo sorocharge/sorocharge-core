@@ -155,6 +155,22 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
     Ok(escaped)
 }
 
+/// Optional parameters of a `WWW-Authenticate: Payment` challenge (issue
+/// #478). Each one that is set is written to the header; the default writes
+/// none of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChallengeOptions<'a> {
+    /// Free-text description of the challenge, written as `description=`.
+    pub description: Option<&'a str>,
+    /// Server-defined opaque value echoed back through the round trip,
+    /// written as `opaque=`. Servers use it to carry state (e.g. a signed
+    /// nonce) without storing it.
+    pub opaque: Option<&'a str>,
+    /// A digest that binds the request body to the challenge, written as
+    /// `digest=`. Absent means the server does not bind a body.
+    pub digest: Option<&'a str>,
+}
+
 /// Builds a `WWW-Authenticate: Payment ...` header value for a `"stellar"`
 /// `"charge"` challenge.
 ///
@@ -164,11 +180,34 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
 /// `encode_base64url_jcs` produces). Anything outside that alphabet is
 /// refused with [`MppError::InvalidChallenge`] rather than producing a header
 /// that does not parse back to the same values.
+// Used by tests and the fuzzing surface; the servers call the
+// `_with_options` form directly.
+#[cfg_attr(not(any(test, feature = "fuzzing")), allow(dead_code))]
 pub fn build_www_authenticate_header(
     id: &str,
     realm: &str,
     request_b64: &str,
     expires: Option<&str>,
+) -> Result<String, MppError> {
+    build_www_authenticate_header_with_options(
+        id,
+        realm,
+        request_b64,
+        expires,
+        ChallengeOptions::default(),
+    )
+}
+
+/// [`build_www_authenticate_header`], also writing the optional
+/// `description`, `opaque` and `digest` parameters set in `options`. Each is
+/// escaped like `id` and `realm`, and refused the same way when it holds a
+/// character a quoted-string cannot carry.
+pub fn build_www_authenticate_header_with_options(
+    id: &str,
+    realm: &str,
+    request_b64: &str,
+    expires: Option<&str>,
+    options: ChallengeOptions<'_>,
 ) -> Result<String, MppError> {
     // `request` is not escaped: the spec defines it as base64url of the JCS
     // charge request, which never needs it. A value outside that alphabet
@@ -187,9 +226,17 @@ pub fn build_www_authenticate_header(
     let mut header = format!(
         "Payment id=\"{escaped_id}\", realm=\"{escaped_realm}\", method=\"stellar\", intent=\"charge\", request=\"{request_b64}\""
     );
-    if let Some(expires) = expires {
-        let escaped_expires = escape_quoted_string(expires)?;
-        header.push_str(&format!(", expires=\"{escaped_expires}\""));
+    let optional = [
+        ("expires", expires),
+        ("description", options.description),
+        ("opaque", options.opaque),
+        ("digest", options.digest),
+    ];
+    for (name, value) in optional {
+        if let Some(value) = value {
+            let escaped = escape_quoted_string(value)?;
+            header.push_str(&format!(", {name}=\"{escaped}\""));
+        }
     }
     Ok(header)
 }
@@ -429,6 +476,58 @@ mod tests {
         assert_eq!(params.get("intent").unwrap(), "charge");
         assert_eq!(params.get("request").unwrap(), "eyJhbW91bnQiOiIxMDAwIn0");
         assert_eq!(params.get("expires").unwrap(), "2025-01-15T12:05:00Z");
+        assert!(!params.contains_key("description"));
+        assert!(!params.contains_key("opaque"));
+        assert!(!params.contains_key("digest"));
+    }
+
+    #[test]
+    fn build_with_optional_params_round_trips() {
+        let header = build_www_authenticate_header_with_options(
+            "id1",
+            "example.com",
+            "dGVzdA",
+            Some("2025-01-15T12:05:00Z"),
+            ChallengeOptions {
+                description: Some("Pay for access"),
+                opaque: Some("server-state-token"),
+                digest: Some("sha-256=abc123"),
+            },
+        )
+        .unwrap();
+        let params = parse_payment_auth_params(&header).unwrap();
+        assert_eq!(
+            params.get("description").map(String::as_str),
+            Some("Pay for access")
+        );
+        assert_eq!(
+            params.get("opaque").map(String::as_str),
+            Some("server-state-token")
+        );
+        assert_eq!(
+            params.get("digest").map(String::as_str),
+            Some("sha-256=abc123")
+        );
+    }
+
+    #[test]
+    fn build_with_description_only_omits_opaque_and_digest() {
+        let header = build_www_authenticate_header_with_options(
+            "id2",
+            "example.com",
+            "dGVzdA",
+            None,
+            ChallengeOptions {
+                description: Some("hello"),
+                opaque: None,
+                digest: None,
+            },
+        )
+        .unwrap();
+        let params = parse_payment_auth_params(&header).unwrap();
+        assert_eq!(params.get("description").map(String::as_str), Some("hello"));
+        assert!(!params.contains_key("opaque"));
+        assert!(!params.contains_key("digest"));
     }
 
     /// `encode_base64url_jcs` must return `MppError::EncodingFailed`, not
