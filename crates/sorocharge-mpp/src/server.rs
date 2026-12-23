@@ -2908,4 +2908,81 @@ mod tests {
             "SettlementFailed and VerificationFailed must be distinct MppError variants"
         );
     }
+
+    // ── Issue #501 — hex_decode_32 ────────────────────────────────────────
+
+    #[test]
+    fn hex_decode_32_accepts_valid_lowercase() {
+        let s = "a".repeat(64);
+        assert!(
+            hex_decode_32(&s).is_some(),
+            "a valid 64-char lowercase hex string must decode successfully"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_accepts_valid_uppercase() {
+        let s = "A".repeat(64);
+        assert!(
+            hex_decode_32(&s).is_some(),
+            "a valid 64-char uppercase hex string must decode successfully"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_produces_correct_bytes() {
+        let s = "00".repeat(32);
+        assert_eq!(hex_decode_32(&s), Some([0u8; 32]));
+
+        let s = "ff".repeat(32);
+        assert_eq!(hex_decode_32(&s), Some([0xffu8; 32]));
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_63_char_input() {
+        let s = "a".repeat(63);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "a 63-char string must be rejected (not a multiple of 2 bytes for 32 bytes)"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_65_char_input() {
+        let s = "a".repeat(65);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "a 65-char string must be rejected (too long for 32 bytes)"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_non_hex_chars() {
+        // 'g' is not a valid hex digit
+        let s = "g".repeat(64);
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "non-hex characters in a 64-char string must cause rejection"
+        );
+    }
+
+    #[test]
+    fn hex_decode_32_rejects_multibyte_utf8_even_if_byte_length_is_64() {
+        // 'ÿ' is 2 bytes in UTF-8, so 32 repetitions → 64 bytes, but
+        // s.len() == 64 while the string is 32 unicode chars, all non-ASCII.
+        let s = "ÿ".repeat(32);
+        assert_eq!(
+            s.len(),
+            64,
+            "pre-condition: 32×'ÿ' must be 64 bytes in UTF-8"
+        );
+        assert_eq!(
+            hex_decode_32(&s),
+            None,
+            "multibyte UTF-8 chars that happen to yield 64 bytes must be rejected"
+        );
+    }
 }
