@@ -21,21 +21,24 @@ how it is judged. Maintainers are listed in
 ## How a pull request gets merged
 
 1. The contributor opens the pull request. `auto-merge` shows as pending:
-   "Waiting for @ciscokwiz to approve <commit>".
-2. A maintainer approves **the latest commit**, in either of two ways:
-   - On the pull request, open **Files changed**, press **Review changes**,
-     choose **Approve** and press **Submit review**.
+   "Waiting for @ciscokwiz to approve: comment /approve".
+2. A maintainer approves **the latest commit**, in any of three ways:
+   - Comment `/approve` on its own. It approves the commit that was the
+     pull request's latest when the comment was written; a push after it
+     needs a new `/approve`. This also works on a pull request opened from
+     the maintainer's own account, which GitHub does not let its author
+     approve as a review.
    - Or comment `/approve <first 7 characters of the latest commit>`, for
-     example `/approve 1a2b3c4`. This is the way to approve a pull request
-     opened from the maintainer's own account, which GitHub does not let its
-     author approve as a review.
+     example `/approve 1a2b3c4`, to name the commit.
+   - Or, on the pull request, open **Files changed**, press **Review
+     changes**, choose **Approve** and press **Submit review**.
 3. Once the other four checks are green on that commit, the gate sets
    `auto-merge` to green and merges the pull request with a merge commit.
    An approval by comment is picked up at once; an Approve review is picked
    up within about 10 minutes, or at once if a check finishes after it.
 
-A push after the approval needs a new approval, because the approval names a
-commit. A maintainer's "Request changes" review blocks the merge until they
+A push after the approval needs a new approval, because an approval covers
+only the commit it was given for. A maintainer's "Request changes" review blocks the merge until they
 approve.
 
 The gate never merges a pull request that changes
