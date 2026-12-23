@@ -834,6 +834,77 @@ mod tests {
         );
     }
 
+    /// Pins step 7 of the doc-comment check order: `AmountNonPositive` is
+    /// returned for a non-positive amount in the *entry's own invocation*,
+    /// distinct from step 1 which checks `expected.amount`. Step 1 already
+    /// guards `expected.amount`, so only the entry-side branch is reachable
+    /// here — we verify it fires before `AmountMismatch` by passing a valid
+    /// (positive) `expected.amount` and an entry whose invocation encodes a
+    /// non-positive transfer amount.
+    ///
+    /// Because `build_charge_entry` rejects non-positive amounts, we
+    /// construct the entry manually using `build_charge_entry_with_nonce`
+    /// on a positive amount, then patch the invocation's amount argument
+    /// in the XDR. This matches the tamper pattern used elsewhere in this
+    /// test module.
+    #[test]
+    fn rejects_non_positive_amount_in_entry_invocation() {
+        use crate::entry::{build_charge_entry_with_nonce, CredentialKind};
+        use crate::sign::{sign_entry, Signer as SorochargeSigner};
+        use ed25519_dalek::{Signer as DalekSigner, SigningKey};
+        use stellar_xdr::{Int128Parts, SorobanAuthorizationEntry};
+
+        struct LocalSigner(SigningKey);
+        impl SorochargeSigner for LocalSigner {
+            fn sign_preimage(&self, preimage: &[u8]) -> Result<[u8; 64], SorochargeError> {
+                Ok(self.0.sign(preimage).to_bytes())
+            }
+            fn address(&self) -> crate::entry::Address {
+                ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    self.0.verifying_key().to_bytes(),
+                ))))
+            }
+        }
+
+        let signer = LocalSigner(SigningKey::from_bytes(&[0x33; 32]));
+        let params = ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1_000,
+            payer: signer.address(),
+            recipient: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+                .parse()
+                .unwrap(),
+            valid_until_ledger: 100_000,
+        };
+        const NETWORK: &str = "Test SDF Network ; September 2015";
+        let unsigned = build_charge_entry_with_nonce(&params, CredentialKind::Legacy, 0).unwrap();
+        let signed = sign_entry(unsigned, &signer, NETWORK).unwrap();
+
+        // Patch the invocation's amount argument to 0 (non-positive).
+        let mut xdr_entry = signed.as_xdr().clone();
+        let SorobanAuthorizedFunction::ContractFn(ref mut invoke) =
+            xdr_entry.root_invocation.function
+        else {
+            panic!("expected ContractFn");
+        };
+        let mut args = invoke.args.to_vec();
+        args[2] = ScVal::I128(Int128Parts { hi: 0, lo: 0 });
+        invoke.args = args.try_into().unwrap();
+        let tampered = crate::sign::SignedEntry::from_xdr(SorobanAuthorizationEntry {
+            credentials: xdr_entry.credentials,
+            root_invocation: xdr_entry.root_invocation,
+        });
+
+        let result = verify_entry(&tampered, &params, 99_999, NETWORK);
+        assert_eq!(
+            result,
+            Err(SorochargeError::AmountNonPositive),
+            "step 7: a non-positive amount in the entry's invocation must return AmountNonPositive"
+        );
+    }
+
     #[test]
     fn rejects_wrong_recipient() {
         let f = load("legacy_transfer_signed");

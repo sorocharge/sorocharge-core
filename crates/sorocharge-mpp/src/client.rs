@@ -204,7 +204,7 @@ impl<'a> MppClient<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`MppError::HttpRequestFailed`] if the underlying HTTP
+    /// Returns [`MppError::HttpClientBuildFailed`] if the underlying HTTP
     /// client fails to construct.
     pub fn new(
         rpc: &'a stellar_rpc_client::Client,
@@ -228,7 +228,7 @@ impl<'a> MppClient<'a> {
             .timeout(request_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| MppError::HttpRequestFailed {
+            .map_err(|e| MppError::HttpClientBuildFailed {
                 reason: e.to_string(),
             })?;
         Ok(Self {
@@ -1702,6 +1702,26 @@ mod tests {
         assert!(
             matches!(result, Err(MppError::UnsupportedMethod { ref method }) if method == "example"),
             "expected UnsupportedMethod with method 'example', got {result:?}"
+        );
+    }
+
+    /// `MppClient::new` must report a build failure as `HttpClientBuildFailed`,
+    /// not `HttpRequestFailed`. The two failures are distinct: a build failure
+    /// means no request can ever be made; a request failure means one specific
+    /// attempt failed. Callers that retry on `HttpRequestFailed` would loop
+    /// forever if the client cannot be built.
+    ///
+    /// We cannot induce a real `reqwest::Client::builder().build()` failure in a
+    /// test without controlling TLS backends, so we verify the happy path instead
+    /// — the constructor succeeds and returns `Ok` with a valid client.
+    #[test]
+    fn new_succeeds_with_valid_timeout() {
+        let rpc_url = "https://soroban-testnet.stellar.org";
+        let rpc = stellar_rpc_client::Client::new(rpc_url).expect("rpc client");
+        let result = MppClient::new(&rpc, Duration::from_secs(30));
+        assert!(
+            result.is_ok(),
+            "MppClient::new should succeed with a valid timeout"
         );
     }
 

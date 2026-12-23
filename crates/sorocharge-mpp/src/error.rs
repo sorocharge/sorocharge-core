@@ -25,10 +25,17 @@ pub struct MppResponseSnapshot {
 pub enum MppError {
     /// The underlying HTTP request itself failed.
     ///
-    /// Returned when the initial or paid HTTP request fails to send, or when
-    /// `MppClient::new` cannot construct its underlying `reqwest` client.
-    /// GET convenience requests also retain their bounded retry behavior.
+    /// Audited return sites, all in `client.rs`: `retry_get`, when every
+    /// attempt of the initial `GET` fails at the transport level (`reason`
+    /// names the last attempt), and the paid retry in `get_with_payment`,
+    /// when that request fails to send.
     HttpRequestFailed { reason: String },
+    /// The HTTP client could not be constructed (e.g. a TLS backend problem).
+    ///
+    /// Returned by `MppClient::new` when `reqwest::Client::builder().build()`
+    /// fails. A build failure is not a failed request — the client does not
+    /// exist yet — so retrying on `HttpRequestFailed` would loop forever.
+    HttpClientBuildFailed { reason: String },
     /// The initial, unpaid request responded with neither `402` nor `200`.
     ///
     /// A signed credential has not yet been built or sent when this is
@@ -104,10 +111,15 @@ pub enum MppError {
     /// The challenge's `request` field did not base64url-decode to valid
     /// charge-request JSON.
     ///
-    /// Returned by `encode_base64url_jcs` in `header.rs` (when JCS serialization
-    /// fails) and by client challenge-parsing logic when the `request` parameter
+    /// Returned by client challenge-parsing logic when the `request` parameter
     /// fails to decode or deserialize. Audited for issue #294; no mismatch found.
     InvalidChargeRequest { reason: String },
+    /// JCS serialization failed when encoding a value to base64url.
+    ///
+    /// Returned by `encode_base64url_jcs` in `header.rs` for any caller:
+    /// charge requests, credentials, and receipts. Using `InvalidChargeRequest`
+    /// for all callers was misleading when encoding credentials or receipts.
+    EncodingFailed { reason: String },
     /// A network identifier this crate does not have a CAIP-2 mapping for.
     ///
     /// Returned by `caip2_for_passphrase` in `network.rs` when given a network
@@ -328,6 +340,9 @@ impl fmt::Display for MppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HttpRequestFailed { reason } => write!(f, "HTTP request failed: {reason}"),
+            Self::HttpClientBuildFailed { reason } => {
+                write!(f, "HTTP client build failed: {reason}")
+            }
             Self::UnexpectedStatus { status } => {
                 write!(f, "unexpected HTTP status {status} (expected 402 or 200)")
             }
@@ -357,6 +372,7 @@ impl fmt::Display for MppError {
             Self::InvalidChargeRequest { reason } => {
                 write!(f, "invalid charge request: {reason}")
             }
+            Self::EncodingFailed { reason } => write!(f, "encoding failed: {reason}"),
             Self::UnsupportedNetwork { network } => write!(f, "unsupported network: {network}"),
             Self::ChallengeExpired => write!(f, "challenge has expired"),
             Self::FeeExceedsCeiling {
@@ -518,6 +534,8 @@ impl MppError {
                 ("settlement-failed", "Payment Settlement Failed", 402, true)
             }
             Self::HttpRequestFailed { .. }
+            | Self::HttpClientBuildFailed { .. }
+            | Self::EncodingFailed { .. }
             | Self::UnexpectedStatus { .. }
             | Self::UnexpectedStatusAfterPayment { .. }
             | Self::InvalidReceipt { .. }
