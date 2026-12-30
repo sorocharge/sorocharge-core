@@ -3,20 +3,23 @@ name: merge-gate
 # The required `auto-merge` check (see docs/merge-gate.md).
 #
 # Every trigger below runs main's copy of this file, never a pull
-# request's: pull_request_target, issue_comment, workflow_run and schedule
-# all take the workflow from the default branch. The job checks out only
-# the gate's script and settings from main and never checks out or runs
-# pull-request code, so a pull request cannot change how it is judged.
+# request's: issue_comment, workflow_run and schedule all take the workflow
+# from the default branch. The job checks out only the gate's script and
+# settings from main and never checks out or runs pull-request code, so a
+# pull request cannot change how it is judged.
+#
+# There is no pull_request_target trigger: GitHub blocks those workflows by
+# default in public repositories (every such run here ended in
+# startup_failure), so a new push is picked up when `ci` starts instead.
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
-  # A maintainer's "/approve <commit>" comment.
+  # A maintainer's "/approve" comment.
   issue_comment:
     types: [created]
-  # The other required checks finishing.
+  # `ci` starting on a new push (to show auto-merge as pending at once) and
+  # finishing (to merge once everything is green).
   workflow_run:
     workflows: [ci]
-    types: [completed]
+    types: [requested, completed]
   # Picks up Approve reviews, which no trusted trigger reports at once.
   schedule:
     - cron: "*/10 * * * *"
@@ -32,7 +35,7 @@ jobs:
   gate:
     if: github.event_name != 'issue_comment' || github.event.issue.pull_request
     concurrency:
-      group: merge-gate-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr || github.run_id }}
+      group: merge-gate-${{ github.event.issue.number || github.event.workflow_run.head_sha || github.event.inputs.pr || github.run_id }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
